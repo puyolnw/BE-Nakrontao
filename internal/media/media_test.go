@@ -47,7 +47,7 @@ func chunk(id string, data []byte) []byte {
 func TestStripWebP(t *testing.T) {
 	vp8x := make([]byte, 10)
 	vp8x[0] = 0x08 | 0x04
-	body := append(chunk("VP8X", vp8x), chunk("VP8 ", []byte("pixels"))...)
+	body := append(chunk("VP8X", vp8x), chunk("VP8 ", []byte("\x00\x00\x00\x9d\x01\x2a pixels"))...)
 	body = append(body, chunk("EXIF", []byte("GPS-SECRET"))...)
 	body = append(body, chunk("XMP ", []byte("<author>x</author>"))...)
 	file := append([]byte("RIFF"), 0, 0, 0, 0)
@@ -73,5 +73,28 @@ func TestStripWebP(t *testing.T) {
 	}
 	if _, err := stripWebP([]byte("RIFF\x10\x00\x00\x00WEBPVP8 \xff\xff\xff\x7f")); err == nil {
 		t.Fatal("truncated chunk accepted")
+	}
+	garbage := append([]byte("RIFF\x10\x00\x00\x00WEBP"), chunk("VP8 ", []byte("this is not a picture"))...)
+	if _, err := stripWebP(garbage); err == nil {
+		t.Fatal("file without a picture accepted")
+	}
+}
+
+func TestPlayable(t *testing.T) {
+	box := func(kind string, n int) []byte {
+		b := make([]byte, 8+n)
+		binary.BigEndian.PutUint32(b, uint32(8+n))
+		copy(b[4:], kind)
+		return b
+	}
+	good := append(append(box("ftyp", 8), box("mdat", 40)...), box("moov", 20)...)
+	if !playable(bytes.NewReader(good), ".mp4") {
+		t.Fatal("valid file refused")
+	}
+	if playable(bytes.NewReader(append(box("ftyp", 8), "just some text, not a video"...)), ".mp4") {
+		t.Fatal("fake video accepted")
+	}
+	if playable(bytes.NewReader(good[:len(good)-10]), ".mp4") {
+		t.Fatal("cut-off upload accepted")
 	}
 }

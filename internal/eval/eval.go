@@ -3,11 +3,15 @@
 package eval
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
+	"github.com/reclover/sinakhontao/internal/auth"
+	"golang.org/x/text/encoding/charmap"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -70,8 +75,17 @@ func (h *Handler) ListQuestions(w http.ResponseWriter, r *http.Request) error {
 // ImportQuestions accepts the AI_Test_Set sheet as CSV:
 // test_id, lang, question, reference_answer, relevant_doc_ids (separated by ;), category, difficulty, reviewer
 func (h *Handler) ImportQuestions(w http.ResponseWriter, r *http.Request) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 5<<20)
-	cr := csv.NewReader(r.Body)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 5<<20))
+	if err != nil {
+		return httpx.BadRequest("CSV file is too large (max 5 MB)")
+	}
+	// Excel on Thai Windows saves "CSV" as windows-874; read as UTF-8 the questions would be ruined.
+	if !utf8.Valid(raw) {
+		if raw, err = charmap.Windows874.NewDecoder().Bytes(raw); err != nil || bytes.ContainsRune(raw, utf8.RuneError) {
+			return httpx.BadRequest("CSV must be UTF-8")
+		}
+	}
+	cr := csv.NewReader(bytes.NewReader(raw))
 	cr.FieldsPerRecord = -1
 	header, err := cr.Read()
 	if err != nil {
@@ -97,7 +111,8 @@ func (h *Handler) ImportQuestions(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	defer tx.Rollback(r.Context())
-	n := 0
+	n, replaced := 0, 0
+	seen := map[string]int{}
 	for line := 2; ; line++ {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
@@ -119,24 +134,64 @@ func (h *Handler) ImportQuestions(w http.ResponseWriter, r *http.Request) error 
 		if get(rec, "test_id") == "" || get(rec, "question") == "" || len(docs) == 0 {
 			return httpx.BadRequest(fmt.Sprintf("line %d: test_id, question and relevant_doc_ids are required", line))
 		}
+		code := get(rec, "test_id")
+		if first, dup := seen[code]; dup {
+			return httpx.BadRequest(fmt.Sprintf("line %d: test_id %s repeats line %d", line, code, first))
+		}
+		seen[code] = line
 		diff := get(rec, "difficulty")
 		if diff == "" {
 			diff = "medium"
 		}
-		_, err = tx.Exec(r.Context(), `INSERT INTO eval_questions(code, lang, question, reference_answer, relevant_docs, category, difficulty, reviewer)
+		var existed bool
+		err = tx.QueryRow(r.Context(), `INSERT INTO eval_questions(code, lang, question, reference_answer, relevant_docs, category, difficulty, reviewer)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (code) DO UPDATE SET lang=EXCLUDED.lang, question=EXCLUDED.question,
 			reference_answer=EXCLUDED.reference_answer, relevant_docs=EXCLUDED.relevant_docs, category=EXCLUDED.category,
-			difficulty=EXCLUDED.difficulty, reviewer=EXCLUDED.reviewer`,
-			get(rec, "test_id"), lang, get(rec, "question"), get(rec, "reference_answer"), docs, get(rec, "category"), diff, get(rec, "reviewer"))
+			difficulty=EXCLUDED.difficulty, reviewer=EXCLUDED.reviewer RETURNING xmax <> 0`,
+			code, lang, get(rec, "question"), get(rec, "reference_answer"), docs, get(rec, "category"), diff, get(rec, "reviewer")).Scan(&existed)
 		if err != nil {
 			return err
 		}
+		if existed {
+			replaced++
+		}
 		n++
+	}
+	if replaced > 0 && r.URL.Query().Get("replace") != "1" {
+		return httpx.Conflict("would_replace", fmt.Sprintf("%d questions already exist", replaced))
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		return err
 	}
-	return httpx.JSON(w, http.StatusOK, map[string]int{"imported": n})
+	h.audit(r, "import", "eval_question", 0, map[string]int{"added": n - replaced, "replaced": replaced})
+	return httpx.JSON(w, http.StatusOK, map[string]int{"imported": n, "replaced": replaced})
+}
+
+func (h *Handler) audit(r *http.Request, action, entity string, id int64, detail any) {
+	if u := auth.FromContext(r.Context()); u != nil {
+		auth.Audit(r.Context(), h.DB, u.ID, action, entity, id, detail)
+	}
+}
+
+// DeleteQuestion removes one test question together with its past results.
+func (h *Handler) DeleteQuestion(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.PathID(r)
+	if err != nil {
+		return err
+	}
+	if h.running.Load() {
+		return httpx.Conflict("busy", "another evaluation run is in progress")
+	}
+	var code string
+	err = h.DB.QueryRow(r.Context(), `DELETE FROM eval_questions WHERE id=$1 RETURNING code`, id).Scan(&code)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound()
+	}
+	if err != nil {
+		return err
+	}
+	h.audit(r, "delete", "eval_question", id, map[string]string{"code": code})
+	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) error {
@@ -165,11 +220,14 @@ func (h *Handler) StartRun(w http.ResponseWriter, r *http.Request) error {
 	if !h.running.CompareAndSwap(false, true) {
 		return &httpx.Error{Status: http.StatusConflict, Code: "busy", Message: "another evaluation run is in progress"}
 	}
+	// Results are only comparable within one pair of models, so every run records them.
+	in.Note = strings.TrimSpace(in.Note + " [embedder=" + h.RAG.Retriever.Embedder.Name() + ", llm=" + h.RAG.LLM.Name() + "]")
 	var id int64
 	if err := h.DB.QueryRow(r.Context(), `INSERT INTO eval_runs(mode, k, note) VALUES ($1,$2,$3) RETURNING id`, in.Mode, in.K, in.Note).Scan(&id); err != nil {
 		h.running.Store(false)
 		return err
 	}
+	h.audit(r, "create", "eval_run", id, map[string]any{"mode": in.Mode, "k": in.K})
 	go h.run(id, rag.Mode(in.Mode), in.K, in.WithAnswers)
 	return httpx.JSON(w, http.StatusAccepted, map[string]int64{"id": id})
 }
@@ -274,7 +332,7 @@ func (h *Handler) Grade(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(w, r, &in); err != nil {
 		return err
 	}
-	if in.Correct < 1 || in.Correct > 5 || in.Faithful < 1 || in.Faithful > 5 || len(in.Note) > 2000 {
+	if in.Correct < 1 || in.Correct > 5 || in.Faithful < 1 || in.Faithful > 5 || utf8.RuneCountInString(in.Note) > 2000 {
 		return httpx.BadRequest("scores must be 1-5")
 	}
 	tag, err := h.DB.Exec(r.Context(), `UPDATE eval_results SET expert_correct=$2, expert_faithful=$3, expert_note=$4 WHERE id=$1`, id, in.Correct, in.Faithful, in.Note)
@@ -284,13 +342,14 @@ func (h *Handler) Grade(w http.ResponseWriter, r *http.Request) error {
 	if tag.RowsAffected() == 0 {
 		return httpx.NotFound()
 	}
+	h.audit(r, "score", "eval_result", id, nil)
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) ExportRuns(w http.ResponseWriter, r *http.Request) error {
 	rows, err := h.DB.Query(r.Context(), `SELECT r.id, r.mode, r.k, q.code, q.lang, q.category, q.difficulty,
 		array_to_string(q.relevant_docs, ';'), array_to_string(e.retrieved_docs, ';'), e.recall, e.rr, e.latency_ms,
-		coalesce(e.expert_correct::text,''), coalesce(e.expert_faithful::text,''), e.answer
+		coalesce(e.expert_correct::text,''), coalesce(e.expert_faithful::text,''), e.expert_note, e.answer
 		FROM eval_results e JOIN eval_runs r ON r.id = e.run_id JOIN eval_questions q ON q.id = e.question_id
 		ORDER BY r.id, q.id`)
 	if err != nil {
@@ -301,17 +360,17 @@ func (h *Handler) ExportRuns(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Disposition", `attachment; filename="eval-results.csv"`)
 	w.Write([]byte("\xEF\xBB\xBF"))
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"run_id", "mode", "k", "test_id", "lang", "category", "difficulty", "relevant_docs", "retrieved_docs", "recall_at_k", "reciprocal_rank", "latency_ms", "expert_correct", "expert_faithful", "answer"})
+	cw.Write([]string{"run_id", "mode", "k", "test_id", "lang", "category", "difficulty", "relevant_docs", "retrieved_docs", "recall_at_k", "reciprocal_rank", "latency_ms", "expert_correct", "expert_faithful", "expert_note", "answer"})
 	for rows.Next() {
 		var runID int64
 		var k, lat int
-		var mode, code, lang, cat, diff, rel, ret, ec, ef, ans string
+		var mode, code, lang, cat, diff, rel, ret, ec, ef, en, ans string
 		var rec, rr float64
-		if err := rows.Scan(&runID, &mode, &k, &code, &lang, &cat, &diff, &rel, &ret, &rec, &rr, &lat, &ec, &ef, &ans); err != nil {
+		if err := rows.Scan(&runID, &mode, &k, &code, &lang, &cat, &diff, &rel, &ret, &rec, &rr, &lat, &ec, &ef, &en, &ans); err != nil {
 			return err
 		}
-		cw.Write([]string{strconv.FormatInt(runID, 10), mode, strconv.Itoa(k), httpx.CSVSafe(code), lang, httpx.CSVSafe(cat), diff, httpx.CSVSafe(rel), httpx.CSVSafe(ret),
-			strconv.FormatFloat(rec, 'f', 4, 64), strconv.FormatFloat(rr, 'f', 4, 64), strconv.Itoa(lat), ec, ef, httpx.CSVSafe(ans)})
+		cw.Write([]string{strconv.FormatInt(runID, 10), mode, strconv.Itoa(k), httpx.CSVSafe(code), lang, httpx.CSVSafe(cat), httpx.CSVSafe(diff), httpx.CSVSafe(rel), httpx.CSVSafe(ret),
+			strconv.FormatFloat(rec, 'f', 4, 64), strconv.FormatFloat(rr, 'f', 4, 64), strconv.Itoa(lat), ec, ef, httpx.CSVSafe(en), httpx.CSVSafe(ans)})
 	}
 	cw.Flush()
 	return rows.Err()

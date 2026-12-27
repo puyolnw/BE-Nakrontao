@@ -25,6 +25,7 @@ import (
 	"github.com/reclover/sinakhontao/internal/media"
 	"github.com/reclover/sinakhontao/internal/rag"
 	"github.com/reclover/sinakhontao/internal/recommend"
+	"github.com/reclover/sinakhontao/internal/translate"
 )
 
 func main() {
@@ -82,7 +83,7 @@ func run(seedFile string) error {
 	minVec := 0.0 // offline embedder: keyword evidence required
 	if cfg.EmbedURL != "" && cfg.EmbedKey != "" {
 		embedder = &rag.OpenAIEmbedder{URL: cfg.EmbedURL, Key: cfg.EmbedKey, Model: cfg.EmbedModel}
-		minVec = rag.DefaultMinVecSimRemote
+		minVec = cfg.EmbedMinSim
 	}
 	var llm rag.LLM = rag.Extractive{}
 	switch {
@@ -115,17 +116,20 @@ func run(seedFile string) error {
 		}
 	}()
 
+	go ragSvc.KeepIndexFresh(ctx, time.Minute)
+
 	authSvc := auth.NewService(pool, cfg.SecureCookies)
 	editor := authSvc.Require("admin", "editor")
 	admin := authSvc.Require("admin")
-	ins := &insights.Handler{DB: pool, Salt: cfg.IPHashSalt, Track: httpx.NewLimiter(120, 60), Votes: httpx.NewLimiter(3, 3), SurveyDaily: httpx.NewKeyedDailyCap(5)}
+	switchedOff["/survey"], switchedOff["/admin/survey"], switchedOff["/admin/eval"] = !cfg.SurveyEnabled, !cfg.SurveyEnabled, !cfg.EvalEnabled
+	ins := &insights.Handler{DB: pool, IsPage: isPage, Survey: cfg.SurveyEnabled, Salt: cfg.IPHashSalt, Track: httpx.NewLimiter(120, 60), Votes: httpx.NewLimiter(30, 30), SurveyDaily: httpx.NewKeyedDailyCap(200)} // visitors at the shrine share one Wi-Fi address
 	ev := &eval.Handler{DB: pool, RAG: ragSvc}
 	rec := &recommend.Handler{DB: pool}
 	uploadDir := os.Getenv("UPLOAD_DIR")
 	if uploadDir == "" {
 		uploadDir = "uploads"
 	}
-	med := &media.Handler{Dir: uploadDir}
+	med := &media.Handler{Dir: uploadDir, DB: pool}
 
 	mux := http.NewServeMux()
 	w := httpx.Wrap
@@ -142,9 +146,8 @@ func run(seedFile string) error {
 	mux.Handle("POST /api/v1/chat", w(ragSvc.Chat))
 	mux.Handle("POST /api/v1/chat/{id}/feedback", w(ragSvc.Feedback))
 	mux.Handle("POST /api/v1/plan", w(rec.Plan))
-	mux.Handle("GET /api/v1/survey", w(ins.SurveyQuestions))
-	mux.Handle("POST /api/v1/survey", w(ins.SubmitSurvey))
 	mux.Handle("POST /api/v1/track", w(ins.TrackView))
+	mux.Handle("POST /api/v1/event", w(ins.TrackEvent))
 	content.Register(mux, pool, editor, ragSvc.ReindexAsync)
 
 	// Auth
@@ -157,20 +160,32 @@ func run(seedFile string) error {
 	mux.Handle("GET /api/v1/admin/users", admin(w(authSvc.ListUsers)))
 	mux.Handle("POST /api/v1/admin/users", admin(w(authSvc.CreateUser)))
 	mux.Handle("PUT /api/v1/admin/users/{id}", admin(w(authSvc.UpdateUser)))
+	mux.Handle("PUT /api/v1/admin/settings", admin(w(ins.PutSettings)))
 	mux.Handle("PUT /api/v1/admin/settings/{key}", admin(w(ins.PutSetting)))
 	mux.Handle("GET /api/v1/admin/audit", admin(w(ins.AuditLog)))
 	mux.Handle("POST /api/v1/admin/upload", editor(w(med.Upload)))
-	mux.Handle("POST /api/v1/admin/reindex", editor(w(ragSvc.ReindexHandler)))
+	mux.Handle("POST /api/v1/admin/upload-video", editor(w(med.UploadVideo)))
+	mux.Handle("POST /api/v1/admin/reindex", admin(w(ragSvc.ReindexHandler)))
+	tr := &translate.Handler{LLM: llm, Limiter: httpx.NewLimiter(20, 10)}
+	mux.Handle("POST /api/v1/admin/translate", editor(w(tr.Translate)))
 	mux.Handle("GET /api/v1/admin/dashboard", editor(w(ins.Dashboard)))
-	mux.Handle("GET /api/v1/admin/survey-report", editor(w(ins.SurveyReport)))
+	if cfg.SurveyEnabled {
+		mux.Handle("GET /api/v1/survey", w(ins.SurveyQuestions))
+		mux.Handle("POST /api/v1/survey", w(ins.SubmitSurvey))
+		mux.Handle("GET /api/v1/admin/survey-report", editor(w(ins.SurveyReport)))
+		mux.Handle("GET /api/v1/admin/survey-comments", admin(w(ins.SurveyComments)))
+	}
 	mux.Handle("GET /api/v1/admin/export/{kind}", editor(w(ins.Export)))
-	mux.Handle("GET /api/v1/admin/eval/questions", editor(w(ev.ListQuestions)))
-	mux.Handle("POST /api/v1/admin/eval/questions/import", editor(w(ev.ImportQuestions)))
-	mux.Handle("GET /api/v1/admin/eval/runs", editor(w(ev.ListRuns)))
-	mux.Handle("POST /api/v1/admin/eval/runs", admin(w(ev.StartRun)))
-	mux.Handle("GET /api/v1/admin/eval/runs/{id}", editor(w(ev.RunResults)))
-	mux.Handle("PUT /api/v1/admin/eval/results/{id}", editor(w(ev.Grade)))
-	mux.Handle("GET /api/v1/admin/eval/export", editor(w(ev.ExportRuns)))
+	if cfg.EvalEnabled {
+		mux.Handle("GET /api/v1/admin/eval/questions", editor(w(ev.ListQuestions)))
+		mux.Handle("POST /api/v1/admin/eval/questions/import", editor(w(ev.ImportQuestions)))
+		mux.Handle("DELETE /api/v1/admin/eval/questions/{id}", editor(w(ev.DeleteQuestion)))
+		mux.Handle("GET /api/v1/admin/eval/runs", editor(w(ev.ListRuns)))
+		mux.Handle("POST /api/v1/admin/eval/runs", admin(w(ev.StartRun)))
+		mux.Handle("GET /api/v1/admin/eval/runs/{id}", editor(w(ev.RunResults)))
+		mux.Handle("PUT /api/v1/admin/eval/results/{id}", editor(w(ev.Grade)))
+		mux.Handle("GET /api/v1/admin/eval/export", editor(w(ev.ExportRuns)))
+	}
 
 	mux.Handle("GET /uploads/", med.Serve())
 	if cfg.StaticDir != "" {
@@ -179,7 +194,7 @@ func run(seedFile string) error {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpx.Logging(httpx.SecurityHeaders(httpx.APILimit(httpx.NewLimiter(300, 120), httpx.NewLimiter(40, 20), mux))),
+		Handler:           httpx.Logging(httpx.SecurityHeaders(httpx.NewLimits().Guard(mux))),
 		MaxHeaderBytes:    32 << 10,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -197,6 +212,25 @@ func run(seedFile string) error {
 		return err
 	}
 	return nil
+}
+
+// pages are the first path segments of web/src/routes; routes_test.go fails when a new page is missing here.
+var pages = map[string]bool{"": true, "about": true, "admin": true, "articles": true, "ask": true, "calendar": true, "settings": true, "community": true,
+	"guide": true, "history": true, "index.html": true, "places": true, "plan": true, "survey": true, "visit": true, "wish": true}
+
+// adminPages are the segments under /admin.
+var adminPages = map[string]bool{"": true, "account": true, "audit": true, "c": true, "eval": true, "login": true, "settings": true, "survey": true, "users": true}
+
+// switchedOff holds pages that exist in the app but are disabled by configuration; set once at start.
+var switchedOff = map[string]bool{}
+
+func isPage(path string) bool {
+	first, rest, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if first == "admin" {
+		second, _, _ := strings.Cut(rest, "/")
+		return adminPages[second] && !switchedOff["/admin/"+second]
+	}
+	return pages[first] && !switchedOff["/"+first]
 }
 
 // spa serves the built SvelteKit app and falls back to index.html for client-side routes.
@@ -232,8 +266,25 @@ func spa(dir string) http.Handler {
 			files.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", shellCSP())
-		http.ServeFile(w, r, index)
+		// Something that looks like a file but is not there: scanners, or a script from an older release.
+		if strings.HasPrefix(r.URL.Path, "/_app/") || strings.Contains(filepath.Base(r.URL.Path), ".") && filepath.Base(p) != "index.html" {
+			http.Error(w, "404 not found", http.StatusNotFound)
+			return
+		}
+		page, err := os.ReadFile(index)
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		h := w.Header()
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Content-Security-Policy", shellCSP())
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		if !isPage(r.URL.Path) {
+			w.WriteHeader(http.StatusNotFound) // the app draws its own "not found" page
+		}
+		if r.Method != http.MethodHead {
+			w.Write(page)
+		}
 	})
 }

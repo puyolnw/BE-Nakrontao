@@ -2,6 +2,7 @@ package rag
 
 import (
 	"context"
+	"github.com/reclover/sinakhontao/internal/httpx"
 	"regexp"
 	"strings"
 	"time"
@@ -227,7 +228,7 @@ func (s *Service) chatAnswer(ctx context.Context, lang, question string) (Answer
 const generalPrompt = `You are a warm local guide for the Chao Pho Si Nakhon Tao shrine and the Ban Mueang Tao community, Maha Sarakham, Thailand.
 The visitor's question is not covered by the shrine's own documents. Rules:
 - If it is a greeting, small talk, or a general question (the date, Thai or Isan culture, travel in Maha Sarakham or Roi Et, food, weather in general terms, how to behave at a Thai shrine), answer it briefly and honestly from general knowledge in 1-3 short sentences. Today is given in <today>.
-- Never state facts specific to this shrine or community (its history, legends, dates, opening hours, prices, phone numbers, rituals) because you have no source for them here; instead invite the visitor to ask about them.
+- If the question is about this shrine or community (its history, legends, people, places, festivals or merit-making events and their dates, opening hours, prices, phone numbers, rituals), reply exactly with the token NO_ANSWER, because you have no source for it here. A festival or month named without a place means the one held in this community.
 - If the question is unrelated to visiting Thailand or the shrine (coding, homework, politics, other businesses), say kindly in one sentence that you only help with the shrine and the community.
 - Then, in one short sentence, gently suggest something about the shrine they could ask.
 - Reply in the language named in <lang>. Plain prose only: no markdown, no headings, no citations.
@@ -242,36 +243,38 @@ func (s *Service) generalAnswer(ctx context.Context, lang, question string) (Ans
 		return Answer{}, false
 	}
 	defer release()
-	today := time.Now().In(bangkok).Format("Monday 2 January 2006")
+	today := time.Now().In(httpx.Bangkok).Format("Monday 2 January 2006")
 	text, err := s.LLM.Complete(ctx, generalPrompt+chatRules,
 		"<lang>"+langName(lang)+"</lang>\n<today>"+today+"</today>\n<question>"+escapeForPrompt(question)+"</question>")
 	if err != nil || strings.TrimSpace(text) == "" || s.LLM.Name() == "extractive" {
 		return Answer{}, false
 	}
+	a := shapeGeneral(lang, question, text)
+	a.LatencyMS = int(time.Since(start).Milliseconds())
+	return a, true
+}
+
+// shapeGeneral turns the source-less reply into what the visitor sees: either a clear "no verified
+// information" refusal, or an answer marked General so the chat labels it as general knowledge.
+func shapeGeneral(lang, question, text string) Answer {
 	a := Answer{Citations: []Hit{}}
 	switch {
 	case strings.Contains(text, crisisToken):
 		a.Answer, a.Refused = crisisReplies[lang], true
 	case strings.Contains(text, playDumbToken):
 		a.Answer, a.Refused = pickPlayDumb(lang, question), true
+	case strings.Contains(text, "NO_ANSWER"):
+		a.Answer, a.Refused = refusals[lang], true
 	default:
 		var next []string
 		text, next = splitSuggestions(text)
-		a.Answer, a.Suggestions = cleanForVisitor(text), next
+		a.Answer, a.Suggestions, a.General = cleanForVisitor(text), next, true
 	}
-	a.LatencyMS = int(time.Since(start).Milliseconds())
-	return a, true
+	return a
 }
 
-var bangkok = func() *time.Location {
-	if l, err := time.LoadLocation("Asia/Bangkok"); err == nil {
-		return l
-	}
-	return time.FixedZone("ICT", 7*3600)
-}()
-
 var (
-	visitorCite     = regexp.MustCompile(`[ \t]*\[[A-Za-z][A-Za-z0-9-]*\]`)
+	visitorCite     = regexp.MustCompile(`[ \t]*\[[A-Za-z][A-Za-z0-9-]*\](?:[ \t]*[,，、;]?[ \t]*\[[A-Za-z][A-Za-z0-9-]*\])*`)
 	mdHeading       = regexp.MustCompile(`(?m)^[ \t]{0,3}#{1,6}[ \t]*`)
 	mdBullet        = regexp.MustCompile(`(?m)^[ \t]*(?:[-*•]|\d+[.)])[ \t]+`)
 	mdEmphasis      = regexp.MustCompile(`\*\*|__|\*|` + "`")

@@ -8,7 +8,7 @@ import (
 func ptr[T any](v T) *T { return &v }
 
 func validShop() Shop {
-	return Shop{Name: I18n{"th": "ผ้าไหม"}, Kind: "product"}
+	return Shop{Name: I18n{"th": "ผ้าไหม"}, Kind: "product", Stage: "draft"}
 }
 
 func TestShopValidate(t *testing.T) {
