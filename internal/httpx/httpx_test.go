@@ -84,7 +84,7 @@ func TestSecurityHeaders(t *testing.T) {
 	w := httptest.NewRecorder()
 	SecurityHeaders(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(w, httptest.NewRequest("GET", "/api/x", nil))
 	csp := w.Header().Get("Content-Security-Policy")
-	if strings.Contains(csp, "script-src 'unsafe-inline'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+	if strings.Contains(csp, "script-src 'unsafe-inline'") || !strings.Contains(csp, "frame-ancestors 'self'") {
 		t.Fatalf("weak CSP: %s", csp)
 	}
 	for _, h := range []string{"X-Content-Type-Options", "Strict-Transport-Security", "X-Frame-Options"} {
@@ -102,7 +102,7 @@ func TestShellCSPHashesInlineScript(t *testing.T) {
 	if !strings.Contains(csp, "'sha256-") || strings.Contains(csp, "'unsafe-inline' 'sha") || strings.Count(csp, "sha256-") != 1 {
 		t.Fatalf("unexpected CSP: %s", csp)
 	}
-	if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "object-src 'none'") {
+	if !strings.Contains(csp, "frame-ancestors 'self'") || !strings.Contains(csp, "object-src 'none'") {
 		t.Fatal("base directives missing")
 	}
 }

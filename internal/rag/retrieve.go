@@ -2,6 +2,7 @@ package rag
 
 import (
 	"context"
+	"log/slog"
 	"sort"
 
 	"github.com/jackc/pgx/v5"
@@ -34,6 +35,7 @@ type Hit struct {
 	Title   string  `json:"title"`
 	Content string  `json:"-"`
 	Source  string  `json:"source"`
+	URL     string  `json:"url,omitempty"` // page on this site, set for visitor answers only
 	Score   float64 `json:"score"`
 	VecSim  float64 `json:"-"` // best cosine similarity from vector search
 	KwSim   float64 `json:"-"` // best trigram word similarity from keyword search
@@ -56,6 +58,16 @@ func (rt *Retriever) Retrieve(ctx context.Context, mode Mode, lang, query string
 		return nil, nil
 	}
 	vecs, err := rt.Embedder.Embed(ctx, []string{query})
+	if err != nil && mode == ModeHybrid && ctx.Err() == nil {
+		// Visitors still get keyword retrieval while the embedding service is down.
+		slog.Warn("embedding failed, using keyword search only", "err", err)
+		kwHits, err := rt.keywordSearch(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		Rerank(query, kwHits)
+		return topK(dedupe(kwHits), k), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +113,19 @@ func (rt *Retriever) keywordSearch(ctx context.Context, q string) ([]Hit, error)
 		return nil, err
 	}
 	return collect(rows, false)
+}
+
+// titlesIn shows each source under its name in the visitor's language, whichever translation was matched.
+func (rt *Retriever) titlesIn(ctx context.Context, lang string, hits []Hit) {
+	for i := range hits {
+		if hits[i].Lang == lang {
+			continue
+		}
+		var title string
+		if rt.DB.QueryRow(ctx, `SELECT title FROM kb_chunks WHERE doc_code=$1 AND lang=$2 LIMIT 1`, hits[i].DocCode, lang).Scan(&title) == nil && title != "" {
+			hits[i].Title = title
+		}
+	}
 }
 
 func collect(rows pgx.Rows, vector bool) ([]Hit, error) {

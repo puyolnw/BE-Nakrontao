@@ -22,9 +22,12 @@ type Config struct {
 	EmbedURL       string // OpenAI-compatible /v1/embeddings endpoint
 	EmbedKey       string
 	EmbedModel     string
+	EmbedMinSim    float64 // similarity that counts as evidence; depends on the model
 
 	TrustedProxy       string // CIDRs of the reverse proxy, comma separated
 	RetentionDays      int    // chat logs and page views older than this are deleted
+	SurveyEnabled      bool   // the visitor questionnaire and its reports; off until the project needs it
+	EvalEnabled        bool   // the AI research tools (question sets, runs, scores); off like the survey
 	ChatPerMinute      int    // per client
 	ChatDailyCap       int    // global LLM calls per day, cost control
 	ChatPerClientDaily int    // LLM answers per visitor per day
@@ -48,8 +51,11 @@ func Load() (Config, error) {
 		EmbedURL:               os.Getenv("EMBED_URL"),
 		EmbedKey:               os.Getenv("EMBED_API_KEY"),
 		EmbedModel:             env("EMBED_MODEL", "text-embedding-3-small"),
+		EmbedMinSim:            envFloat("EMBED_MIN_SIM", 0.30),
 		TrustedProxy:           os.Getenv("TRUSTED_PROXY"),
 		RetentionDays:          envInt("RETENTION_DAYS", 180),
+		SurveyEnabled:          env("SURVEY_ENABLED", "false") == "true",
+		EvalEnabled:            env("EVAL_ENABLED", "false") == "true",
 		ChatPerMinute:          envInt("CHAT_PER_MINUTE", 10),
 		ChatDailyCap:           envInt("CHAT_DAILY_CAP", 2000),
 		ChatPerClientDaily:     envInt("CHAT_PER_CLIENT_DAILY", 30),
@@ -85,6 +91,13 @@ func env(k, def string) string {
 
 func envInt(k string, def int) int {
 	if v, err := strconv.Atoi(os.Getenv(k)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func envFloat(k string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(k), 64); err == nil && v > 0 {
 		return v
 	}
 	return def

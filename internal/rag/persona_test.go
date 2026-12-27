@@ -99,6 +99,18 @@ func TestShapeReplacesUngroundedAnswers(t *testing.T) {
 	}
 }
 
+func TestShapeGeneral(t *testing.T) {
+	if a := shapeGeneral("th", "งานบุญเดือนสี่", "NO_ANSWER"); !a.Refused || a.General || a.Answer != refusals["th"] {
+		t.Errorf("NO_ANSWER must become the no-information reply: %+v", a)
+	}
+	if a := shapeGeneral("en", "q", "Isan food is spicy.\nNEXT: Who is Chao Pho?"); a.Refused || !a.General || a.Answer != "Isan food is spicy." || len(a.Suggestions) != 1 {
+		t.Errorf("general answer must be labelled: %+v", a)
+	}
+	if a := shapeGeneral("en", "q", crisisToken); !a.Refused || a.General || a.Answer != crisisReplies["en"] {
+		t.Errorf("crisis reply must not be labelled: %+v", a)
+	}
+}
+
 func TestShapeKeepsCitedAnswers(t *testing.T) {
 	in := Answer{Answer: "ศาลอยู่บ้านเมืองเตา [K-001]", Citations: []Hit{{DocCode: "K-001"}}}
 	if a := shape("th", "ศาลอยู่ไหน", in); a.Answer != in.Answer || a.Refused || len(a.Citations) != 1 {
@@ -142,7 +154,7 @@ func TestOpenAICompatQuotaIsBusy(t *testing.T) {
 }
 
 func TestCleanForVisitorStripsMarkersAndMarkdown(t *testing.T) {
-	in := "<think>x</think>## ประวัติ\n**เจ้าพ่อ**ศรีนครเตา เป็นที่เคารพ [K-001] [FAQ-2].\n\n\n- ไหว้ด้วยดอกไม้ [K-003]"
+	in := "<think>x</think>## ประวัติ\n**เจ้าพ่อ**ศรีนครเตา เป็นที่เคารพ [K-001], [FAQ-2].\n\n\n- ไหว้ด้วยดอกไม้ [K-003]"
 	got := cleanForVisitor(in)
 	want := "ประวัติ\nเจ้าพ่อศรีนครเตา เป็นที่เคารพ.\n\nไหว้ด้วยดอกไม้"
 	if got != want {

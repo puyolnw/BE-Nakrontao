@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/reclover/sinakhontao/internal/auth"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,10 +26,7 @@ import (
 // questions and >= 0.40 for on-topic ones in every language, so it is the primary signal.
 // The offline hash embedder cannot separate Thai topics reliably, so with it a keyword match is
 // mandatory; a real embedding model may also pass the gate on semantic similarity alone.
-const (
-	MinKeywordSim          = 0.30
-	DefaultMinVecSimRemote = 0.30
-)
+const MinKeywordSim = 0.30
 
 type Service struct {
 	DB          *pgxpool.Pool
@@ -40,6 +39,9 @@ type Service struct {
 	ClientDaily *httpx.KeyedDailyCap // one visitor, per UTC day
 
 	indexMu   sync.Mutex
+	indexedAt time.Time            // database clock at the start of the last successful index
+	vecCache  map[string][]float32 // vectors of the last index, so an edit embeds only new text
+	stale     atomic.Bool          // the last index attempt failed and must be retried
 	slots     chan struct{}
 	slotsOnce sync.Once
 }
@@ -63,9 +65,12 @@ type Answer struct {
 	ID        int64  `json:"id,omitempty"`
 	Answer    string `json:"answer"`
 	Citations []Hit  `json:"citations"`
-	Retrieved []Hit  `json:"-"` // full ranked retrieval, used for research metrics
+	Related   []Hit  `json:"related,omitempty"` // an article to read next when none was cited
+	Retrieved []Hit  `json:"-"`                 // full ranked retrieval, used for research metrics
 	Refused   bool   `json:"refused"`
 	LatencyMS int    `json:"latency_ms"`
+	// General marks an answer written without any source document, so the chat can label it.
+	General bool `json:"general,omitempty"`
 	// Suggestions are follow-up questions for the visitor chat; the research Ask path leaves them empty.
 	Suggestions []string `json:"suggestions,omitempty"`
 	// Topic is the Classify category of the question; the web app maps it to fixed in-site links.
@@ -118,6 +123,7 @@ func (s *Service) ask(ctx context.Context, system string, mode Mode, lang, quest
 	} else {
 		a.Answer = normalizeCitations(text)
 		a.Citations = citedHits(a.Answer, hits, s.LLM.Name() == "extractive")
+		s.Retriever.titlesIn(ctx, lang, a.Citations)
 	}
 	a.LatencyMS = int(time.Since(start).Milliseconds())
 	return a, nil
@@ -226,6 +232,9 @@ func (s *Service) Chat(w http.ResponseWriter, r *http.Request) error {
 	if a.Citations == nil {
 		a.Citations = []Hit{} // a refusal has none; the column is NOT NULL
 	}
+	if err := s.linkSources(r.Context(), in.Lang, &a); err != nil {
+		slog.Warn("chat source links", "err", err) // the answer is still good without links
+	}
 	cites, _ := json.Marshal(a.Citations)
 	category := Classify(question)
 	if !a.Refused {
@@ -262,27 +271,127 @@ func (s *Service) Feedback(w http.ResponseWriter, r *http.Request) error {
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// Reindex rebuilds kb_chunks from published knowledge and FAQ rows (scope 5.5, 5.11).
+// indexSources selects everything the assistant may answer from, as published on the site:
+// knowledge, FAQ, places, events and shops (scope 5.5, 5.11). Opening hours, fees and dates live in
+// their own columns; they form a separate facts field that Reindex repeats in every chunk of the row,
+// because retrieval keeps only one chunk per document.
+const indexSources = `
+	SELECT k.doc_code, l.key, k.kind, coalesce(k.title->>l.key, k.title->>'th'), '', l.value, k.source
+	FROM knowledge k, jsonb_each_text(k.body) l
+	WHERE k.deleted_at IS NULL AND k.status = 'published' AND (k.publish_at IS NULL OR k.publish_at <= now()) AND l.value <> ''
+	UNION ALL
+	SELECT coalesce(nullif(f.doc_code,''), 'FAQ-' || f.id), l.key, 'faq', f.question->>l.key, '', (f.question->>l.key) || E'\n' || l.value, 'FAQ'
+	FROM faq f, jsonb_each_text(f.answer) l
+	WHERE f.deleted_at IS NULL AND f.published AND (f.publish_at IS NULL OR f.publish_at <= now()) AND l.value <> '' AND coalesce(f.question->>l.key, '') <> ''
+	UNION ALL
+	SELECT coalesce(nullif(p.code,''), 'PLACE-' || p.id), l.key, 'place', coalesce(p.name->>l.key, p.name->>'th'),
+		concat_ws(E'\n',
+			CASE l.key WHEN 'zh' THEN '开放时间：' WHEN 'en' THEN 'Opening hours: ' ELSE 'เวลาเปิด: ' END || coalesce(nullif(p.open_hours->>l.key,''), nullif(p.open_hours->>'th','')),
+			CASE l.key WHEN 'zh' THEN '门票：' WHEN 'en' THEN 'Admission: ' ELSE 'ค่าเข้าชม: ' END || coalesce(nullif(p.fee->>l.key,''), nullif(p.fee->>'th','')),
+			CASE l.key WHEN 'zh' THEN '建议停留（分钟）：' WHEN 'en' THEN 'Suggested visit (minutes): ' ELSE 'เวลาเยี่ยมชมที่แนะนำ (นาที): ' END || nullif(p.visit_minutes,0)), l.value, p.source
+	FROM places p, jsonb_each_text(p.description) l
+	WHERE p.deleted_at IS NULL AND p.published AND (p.publish_at IS NULL OR p.publish_at <= now()) AND l.value <> ''
+	UNION ALL
+	SELECT 'EVENT-' || e.id, l.key, 'event', coalesce(e.title->>l.key, e.title->>'th'),
+		concat_ws(E'\n',
+			CASE l.key WHEN 'zh' THEN '日期（公历，泰国时间）：' WHEN 'en' THEN 'Date (CE, Thai time): ' ELSE 'วันที่ (ค.ศ. เวลาไทย): ' END
+				|| to_char(e.starts_at AT TIME ZONE 'Asia/Bangkok', w.f) || ' – ' || to_char(e.ends_at AT TIME ZONE 'Asia/Bangkok', w.f),
+			CASE l.key WHEN 'zh' THEN '泰历：' WHEN 'en' THEN 'Thai lunar date: ' ELSE 'วันทางจันทรคติ: ' END || coalesce(nullif(e.lunar->>l.key,''), nullif(e.lunar->>'th','')),
+			CASE WHEN e.cancelled THEN CASE l.key WHEN 'zh' THEN '状态：该活动已取消，不会在上述日期举行。' WHEN 'en' THEN 'Status: CANCELLED. This event will not take place on the date above.' ELSE 'สถานะ: ยกเลิกแล้ว งานนี้ไม่จัดตามวันที่ระบุข้างต้น' END END,
+			CASE WHEN NOT e.cancelled THEN CASE e.date_status
+				WHEN 'pending' THEN CASE l.key WHEN 'zh' THEN '具体日期尚未公布，目前只知道大致月份。' WHEN 'en' THEN 'The exact day has not been announced; only the months are known.' ELSE 'ยังไม่ประกาศวันที่แน่นอน รู้เพียงช่วงเดือน' END
+				WHEN 'estimated' THEN CASE l.key WHEN 'zh' THEN '此日期为按惯例推算，须以社区公告为准。' WHEN 'en' THEN 'This date is an estimate from local custom; the community has yet to confirm it.' ELSE 'วันที่นี้เป็นการคาดการณ์ตามธรรมเนียม ต้องรอชุมชนประกาศยืนยัน' END
+			END END,
+			CASE WHEN e.all_day AND NOT e.cancelled AND e.date_status <> 'pending' THEN CASE l.key WHEN 'zh' THEN '具体时间尚未公布。' WHEN 'en' THEN 'Clock times have not been announced.' ELSE 'ยังไม่ประกาศเวลา' END END),
+		concat_ws(E'\n', l.value, nullif(e.preparation->>l.key,'')), e.source
+	FROM events e, jsonb_each_text(e.description) l,
+		LATERAL (SELECT CASE WHEN e.date_status = 'pending' THEN 'YYYY-MM' WHEN e.all_day THEN 'YYYY-MM-DD' ELSE 'YYYY-MM-DD HH24:MI' END AS f) w
+	WHERE e.deleted_at IS NULL AND e.published AND (e.publish_at IS NULL OR e.publish_at <= now()) AND l.value <> ''
+	UNION ALL
+	SELECT 'SHOP-' || h.id, l.key, 'shop', coalesce(h.name->>l.key, h.name->>'th'), '',
+		concat_ws(E'\n', nullif(h.products->>l.key,''),
+			CASE l.key WHEN 'zh' THEN '价格（泰铢）：' WHEN 'en' THEN 'Price (THB): ' ELSE 'ราคา (บาท): ' END
+				|| coalesce(h.price_from, h.price_to)
+				|| CASE WHEN h.price_from <> h.price_to THEN '-' || h.price_to ELSE '' END
+				|| coalesce(' / ' || nullif(coalesce(nullif(h.price_unit->>l.key,''), h.price_unit->>'th'),''), ''),
+			CASE WHEN h.ships THEN CASE l.key WHEN 'zh' THEN '可邮寄' WHEN 'en' THEN 'Postal delivery available' ELSE 'ส่งทางไปรษณีย์ได้' END END,
+			l.value, nullif(h.how_to_buy->>l.key,'')), ''
+	FROM shops h, jsonb_each_text(h.description) l
+	WHERE h.deleted_at IS NULL AND h.published AND (h.publish_at IS NULL OR h.publish_at <= now()) AND l.value <> ''`
+
+// scheduledDue reports whether any indexed row reached its publish time since the last index.
+const scheduledDue = `SELECT EXISTS (
+	SELECT 1 FROM (
+		SELECT publish_at FROM knowledge UNION ALL SELECT publish_at FROM faq UNION ALL SELECT publish_at FROM places
+		UNION ALL SELECT publish_at FROM events UNION ALL SELECT publish_at FROM shops) x
+	WHERE publish_at > $1 AND publish_at <= now())`
+
+// KeepIndexFresh indexes scheduled content once it goes live and retries a failed index, until ctx ends.
+func (s *Service) KeepIndexFresh(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		s.indexMu.Lock()
+		last := s.indexedAt
+		s.indexMu.Unlock()
+		due := s.stale.Load()
+		if !due {
+			if err := s.DB.QueryRow(ctx, scheduledDue, last).Scan(&due); err != nil {
+				slog.Error("schedule check failed", "err", err)
+				continue
+			}
+		}
+		if due {
+			if err := s.Reindex(ctx); err != nil {
+				slog.Error("scheduled reindex failed", "err", err)
+			}
+		}
+	}
+}
+
+// Reindex rebuilds kb_chunks from published content.
 // The knowledge base is small (hundreds of docs), so a full rebuild is simpler and safer than diffing.
 func (s *Service) Reindex(ctx context.Context) error {
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
-	type doc struct{ code, lang, kind, title, body, source string }
+	err := s.reindex(ctx)
+	s.stale.Store(err != nil)
+	return err
+}
+
+var (
+	articleImage = regexp.MustCompile(`!\[([^\]]*)\]\([^)]+\)`)
+	articleTag   = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+	articleBlock = regexp.MustCompile(`(?m)^[ \t]*(?:###? |> |!tip |---+[ \t]*$|\\)?(?:\{:(?:center|right)\} *)?`)
+)
+
+// plainArticle removes the article editor's formatting (web/src/lib/rich.ts) so the model reads only the words.
+func plainArticle(s string) string {
+	s = articleImage.ReplaceAllString(s, "$1")
+	s = strings.ReplaceAll(s, "{{br}}", "\n")
+	s = articleTag.ReplaceAllString(s, "")
+	return articleBlock.ReplaceAllString(s, "")
+}
+
+func (s *Service) reindex(ctx context.Context) error {
+	var startedAt time.Time
+	if err := s.DB.QueryRow(ctx, `SELECT now()`).Scan(&startedAt); err != nil {
+		return err
+	}
+	type doc struct{ code, lang, kind, title, facts, body, source string }
 	var docs []doc
-	rows, err := s.DB.Query(ctx, `
-		SELECT k.doc_code, l.key, k.kind, coalesce(k.title->>l.key, k.title->>'th'), l.value, k.source
-		FROM knowledge k, jsonb_each_text(k.body) l
-		WHERE k.status = 'published' AND l.value <> ''
-		UNION ALL
-		SELECT coalesce(nullif(f.doc_code,''), 'FAQ-' || f.id), l.key, 'faq', f.question->>l.key, (f.question->>l.key) || E'\n' || l.value, 'FAQ'
-		FROM faq f, jsonb_each_text(f.answer) l
-		WHERE f.published AND l.value <> '' AND coalesce(f.question->>l.key, '') <> ''`)
+	rows, err := s.DB.Query(ctx, indexSources)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var d doc
-		if err := rows.Scan(&d.code, &d.lang, &d.kind, &d.title, &d.body, &d.source); err != nil {
+		if err := rows.Scan(&d.code, &d.lang, &d.kind, &d.title, &d.facts, &d.body, &d.source); err != nil {
 			rows.Close()
 			return err
 		}
@@ -299,23 +408,19 @@ func (s *Service) Reindex(ctx context.Context) error {
 	}
 	var chunks []chunk
 	for _, d := range docs {
-		for _, c := range Chunk(d.body) {
-			chunks = append(chunks, chunk{d, c})
+		for _, c := range Chunk(plainArticle(d.body)) {
+			chunks = append(chunks, chunk{d, strings.TrimSpace(d.facts + "\n" + c)})
 		}
 	}
 	texts := make([]string, len(chunks))
 	for i, c := range chunks {
 		texts[i] = c.title + "\n" + c.content
 	}
-	var vecs [][]float32
-	for i := 0; i < len(texts); i += 64 {
-		end := min(i+64, len(texts))
-		v, err := s.Retriever.Embedder.Embed(ctx, texts[i:end])
-		if err != nil {
-			return err
-		}
-		vecs = append(vecs, v...)
+	vectors, err := embedNew(ctx, s.Retriever.Embedder, texts, s.vecCache)
+	if err != nil {
+		return err
 	}
+	s.vecCache = vectors
 
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -327,15 +432,42 @@ func (s *Service) Reindex(ctx context.Context) error {
 	}
 	for i, c := range chunks {
 		if _, err := tx.Exec(ctx, `INSERT INTO kb_chunks(doc_code, lang, kind, title, content, source, embedding) VALUES ($1,$2,$3,$4,$5,$6,$7::vector)`,
-			c.code, c.lang, c.kind, c.title, c.content, c.source, vectorLiteral(vecs[i])); err != nil {
+			c.code, c.lang, c.kind, c.title, c.content, c.source, vectorLiteral(vectors[texts[i]])); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	s.indexedAt = startedAt
 	slog.Info("knowledge base reindexed", "docs", len(docs), "chunks", len(chunks), "embedder", s.Retriever.Embedder.Name())
 	return nil
+}
+
+// embedNew returns a vector for every text, calling the embedder only for texts missing from cache.
+func embedNew(ctx context.Context, e Embedder, texts []string, cache map[string][]float32) (map[string][]float32, error) {
+	out := make(map[string][]float32, len(texts))
+	var missing []string
+	for _, t := range texts {
+		if _, done := out[t]; done {
+			continue
+		}
+		out[t] = cache[t]
+		if out[t] == nil {
+			missing = append(missing, t)
+		}
+	}
+	for i := 0; i < len(missing); i += 64 {
+		batch := missing[i:min(i+64, len(missing))]
+		vecs, err := e.Embed(ctx, batch)
+		if err != nil {
+			return nil, err
+		}
+		for j, t := range batch {
+			out[t] = vecs[j]
+		}
+	}
+	return out, nil
 }
 
 // ReindexAsync is the hook used after CMS edits; it detaches from the request context.
@@ -355,13 +487,17 @@ func (s *Service) ReindexHandler(w http.ResponseWriter, r *http.Request) error {
 	}
 	var n int
 	s.DB.QueryRow(r.Context(), `SELECT count(*) FROM kb_chunks`).Scan(&n)
+	if u := auth.FromContext(r.Context()); u != nil {
+		auth.Audit(r.Context(), s.DB, u.ID, "reindex", "ai", 0, map[string]int{"chunks": n})
+	}
 	return httpx.JSON(w, http.StatusOK, map[string]int{"chunks": n})
 }
 
-// Purge deletes chat logs and page views older than the retention period (threat A5, PDPA).
+// Purge deletes chat logs and visit statistics older than the retention period (threat A5, PDPA).
 func Purge(ctx context.Context, db *pgxpool.Pool, days int) {
 	db.Exec(ctx, `DELETE FROM chat_logs WHERE created_at < now() - make_interval(days => $1)`, days)
 	db.Exec(ctx, `DELETE FROM page_views WHERE created_at < now() - make_interval(days => $1)`, days)
+	db.Exec(ctx, `DELETE FROM app_events WHERE created_at < now() - make_interval(days => $1)`, days)
 	db.Exec(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
 }
 
