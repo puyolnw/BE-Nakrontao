@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -20,12 +21,39 @@ const (
 	argonKeyLen  = 32
 )
 
-var ErrPasswordPolicy = errors.New("password must be 10-128 characters")
+var (
+	ErrPasswordPolicy = errors.New("password must be 10-128 characters")
+	ErrPasswordEasy   = errors.New("password is too easy to guess")
+)
+
+// Each hash takes 19 MiB; a burst of logins must wait in line instead of exhausting memory.
+var hashing = make(chan struct{}, 4)
+
+func oneAtATime() func() {
+	hashing <- struct{}{}
+	return func() { <-hashing }
+}
+
+// tooEasy rejects digits only, very few different characters and the usual first guesses.
+func tooEasy(pw string) bool {
+	seen := map[rune]bool{}
+	digits := true
+	for _, r := range pw {
+		seen[r] = true
+		digits = digits && r >= '0' && r <= '9'
+	}
+	low := strings.ToLower(pw)
+	return digits || len(seen) < 5 || strings.HasPrefix(low, "password") || strings.HasPrefix(low, "qwertyuiop") || strings.HasPrefix(low, "sinakhontao")
+}
 
 func HashPassword(pw string) (string, error) {
-	if len(pw) < 10 || len(pw) > 128 {
+	if n := utf8.RuneCountInString(pw); n < 10 || n > 128 {
 		return "", ErrPasswordPolicy
 	}
+	if tooEasy(pw) {
+		return "", ErrPasswordEasy
+	}
+	defer oneAtATime()()
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -53,6 +81,7 @@ func VerifyPassword(encoded, pw string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
+	defer oneAtATime()()
 	got := argon2.IDKey([]byte(pw), salt, t, m, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }

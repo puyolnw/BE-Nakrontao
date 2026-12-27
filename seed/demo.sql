@@ -88,7 +88,7 @@ INSERT INTO knowledge(doc_code, category, kind, title, body, source, informant, 
 ('K-011','belief','belief',
  '{"th":"ความศรัทธาในทุ่งกุลาร้องไห้","zh":"古拉龙海平原上的信仰","en":"Faith across Thung Kula Ronghai"}',
  '{"th":"ความเชื่อเจ้าพ่อศรีนครเตาพบได้ทั่วทุ่งกุลาร้องไห้ ทั้งชุมชนตอนกลางของทุ่ง เช่น บ้านเมืองบัว และบ้านกู่กาสิงห์ อำเภอเกษตรวิสัย จังหวัดร้อยเอ็ด ชุมชนชายขอบทุ่งด้านใต้ เช่น บ้านไพรขลา อำเภอชุมพลบุรี จังหวัดสุรินทร์ และชุมชนชายขอบด้านตะวันตก คือบ้านเมืองเตาและบ้านเมืองเสือ อำเภอพยัคฆภูมิพิสัย จังหวัดมหาสารคาม\nแต่ละชุมชนมีรูปแบบความเชื่อต่างกันตามบริบทและภูมินิเวศของตน\nบ้านเมืองเตามีความศรัทธาเข้มข้นเป็นพิเศษ เพราะเชื่อว่าเจ้าพ่อคือบรรพบุรุษผู้สร้างบ้านแปลงเมือง และตั้งชื่อชุมชนตามชื่อท่าน จึงเกิดเป็นความทรงจำร่วมของชุมชน แสดงออกผ่านงานเฉลิมฉลองในเดือน 4 ตามจันทรคติของทุกปี",
-   "zh":"西那空涛神信仰遍布整个古拉龙海平原：平原中部的社区，如黎逸府格塞威赛县的孟布村和古卡辛村；南缘的社区，如素林府春蓬武里县的派卡拉村；以及西缘的社区，即玛哈沙拉堪府帕亚卡普米披赛县的孟涛村和孟苏村。\n各社区的信仰形式因其环境与生态而有所不同。\n孟涛村的信仰尤为浓厚，因为村民相信神灵是建村立城的祖先，村名也随其名号而来，从而形成社区的集体记忆，并通过每年农历四月的庆典表现出来。",
+   "zh":"西那空涛神信仰遍布整个古拉龙海平原：平原中部的社区，如黎逸府格塞威赛县的孟布村和古卡辛村；南缘的社区，如素林府春蓬武里县的派卡拉村；以及西缘的社区，即玛哈沙拉堪府帕亚卡普米披赛县的孟涛村和孟苏村。\n各社区的信仰形式因其环境与生态而有所不同。\n孟涛村的信仰尤为浓厚，因为村民相信神灵是建村立城的祖先，村名也随其名号而来，从而形成社区的集体记忆，并通过每年泰历四月的庆典表现出来。",
    "en":"Belief in Chao Pho Si Nakhon Tao runs across Thung Kula Ronghai: in villages at its heart such as Ban Mueang Bua and Ban Ku Ka Sing (Kaset Wisai, Roi Et), on its southern edge at Ban Phrai Khla (Chumphon Buri, Surin), and on its western edge at Ban Mueang Tao and Ban Mueang Suea (Phayakkhaphum Phisai, Maha Sarakham).\nEach community holds the belief in its own way, shaped by its setting.\nIt is strongest in Ban Mueang Tao, which sees Chao Pho as the ancestor who founded the town and named the village after him. That shared memory is renewed at the festival held every year in the fourth lunar month."}',
  'ข้อเสนอโครงการ FF 2569 หมวด 6; พิเนตร ดาวเรือง (2563)','','รอผู้ตรวจสอบชุมชน (A5)','published',11),
 
@@ -125,24 +125,24 @@ INSERT INTO knowledge(doc_code, category, kind, title, body, source, informant, 
 INSERT INTO places(code, category, name, description, lat, lon, open_hours, visit_minutes, tags, source) VALUES
 ('P-001','sacred','{"th":"ศาลเจ้าพ่อศรีนครเตา","zh":"西那空涛神祠","en":"Chao Pho Si Nakhon Tao Shrine"}',
  '{"th":"ศูนย์รวมศรัทธาของชาวบ้านเมืองเตาและผู้คนในทุ่งกุลาร้องไห้ ชาวบ้านนับถือเจ้าพ่อศรีนครเตาเป็นผีปู่ตาและบรรพบุรุษผู้สร้างบ้านแปลงเมือง ทุกปีมีงานบวงสรวงและเฉลิมฉลองในเดือน 4 ตามจันทรคติ\nผู้คนมาขอพรในยามไม่สบายใจ เจ็บป่วย เดินทางไกล หรือก่อนสอบแข่งขัน",
-   "zh":"孟涛村民和古拉龙海民众的信仰中心。村民将西那空涛神奉为祖灵和建村立城的祖先，每年农历四月举行祭祀与庆典。\n人们在心中不安、生病、远行或考试前来此祈福。",
+   "zh":"孟涛村民和古拉龙海民众的信仰中心。村民将西那空涛神奉为祖灵和建村立城的祖先，每年泰历四月举行祭祀与庆典。\n人们在心中不安、生病、远行或考试前来此祈福。",
    "en":"The heart of faith for Ban Mueang Tao and the Thung Kula plain. Villagers honour Chao Pho as their ancestor spirit and founder, with an offering festival each fourth lunar month.\nPeople come to pray when worried, ill, before a long journey or an examination."}',
- 15.5118,103.3868,'06:00–18:00',45,'{shrine,worship,legend}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ'),
+ 15.5118,103.3868,'{"th":"06:00–18:00","zh":"06:00–18:00","en":"06:00–18:00"}',45,'{shrine,worship,legend}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ'),
 ('P-002','history','{"th":"แหล่งโบราณคดีบ้านเมืองเตา","zh":"孟涛村考古遗址","en":"Ban Mueang Tao archaeological site"}',
  '{"th":"ชุมชนโบราณบนที่ดอน มีคูน้ำคันดินขนาดใหญ่ล้อมรอบชั้นเดียว อายุตั้งแต่ก่อนประวัติศาสตร์จนถึงสมัยวัฒนธรรมเขมร ตามการสำรวจของกรมศิลปากร (2529–2546)\nพบเศษภาชนะดินเผา ลูกปัด พระเครื่องดินเผา กำไล เครื่องมือหิน และเครื่องประดับจากหินและกระดูก",
    "zh":"位于高地上的古代聚落，四周环绕一道宽大的护城河与土墙，年代从史前延续到高棉文化时期（泰国艺术厅1986–2003年调查）。\n出土陶器碎片、珠子、陶制佛牌、手镯、石器以及石制和骨制饰品。",
    "en":"An ancient settlement on raised ground inside a single wide moat and earthen bank, from prehistory to the Khmer period (Fine Arts Department survey, 1986–2003).\nFinds include potsherds, beads, terracotta amulets, bangles, stone tools and ornaments of stone and bone."}',
- 15.5130,103.3885,'ตลอดวัน',40,'{archaeology,moat,metal_age}','กรมศิลปากร (อ้างใน ข้อเสนอโครงการ FF 2569); พิกัดโดยประมาณ'),
+ 15.5130,103.3885,'{"th":"ตลอดวัน","zh":"全天","en":"All day"}',40,'{archaeology,moat,metal_age}','กรมศิลปากร (อ้างใน ข้อเสนอโครงการ FF 2569); พิกัดโดยประมาณ'),
 ('P-003','history','{"th":"หนองเตาเหล็ก","zh":"铁炉塘","en":"Nong Tao Lek, the iron-furnace pond"}',
  '{"th":"แหล่งถลุงเหล็กสมัยก่อนประวัติศาสตร์และที่มาของชื่อ \"เมืองเตา\" อยู่ทางทิศตะวันตกเฉียงใต้ของหมู่บ้าน บริเวณหลังโรงเรียนเมืองเตาวิทยาคม ยังพบตะกรันเหล็กและศิลาแลงอยู่มาก\nตามตำนาน ที่นี่คือที่ลูกทั้งหกของเซียงสีสร้างเตาถลุงเหล็กเพื่อตีดาบนวโลหะ",
    "zh":"史前炼铁遗址，也是“孟涛”之名的由来。位于村庄西南方、孟涛威塔亚空中学后方，仍可见大量铁渣与红土石。\n据传说，谢西的六个孩子在此建炉炼铁，打造九金之剑。",
    "en":"A prehistoric iron-smelting site that gave Mueang Tao its name, south-west of the village behind Mueang Tao Witthayakhom School, where slag and laterite are still plentiful.\nIn the legend, Xiang Si six children built the furnace here to forge the nine-metal sword."}',
- 15.5085,103.3832,'ตลอดวัน',30,'{archaeology,iron,legend}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ'),
+ 15.5085,103.3832,'{"th":"ตลอดวัน","zh":"全天","en":"All day"}',30,'{archaeology,iron,legend}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ'),
 ('P-004','culture','{"th":"ลำน้ำเตา","zh":"涛河","en":"The Tao stream"}',
  '{"th":"ลำน้ำสายเล็กที่ไหลผ่านห่างจากชุมชนราว 2 กิโลเมตร เป็นแหล่งน้ำสำคัญเพื่อการอุปโภคบริโภคและการเกษตร ตามตำนาน หลวงศรีนครเตาใช้เวลา 3 ปีขุดคูน้ำล้อมรอบเมือง ซึ่งปัจจุบันเรียกว่าลำน้ำเตา\nชาวบ้านเชื่อเรื่องผีน้ำ จึงขอขมาก่อนลงเล่นน้ำหรือใช้น้ำ",
    "zh":"距村约2公里的小河，是生活与农业的重要水源。据传说，銮·西那空涛花了三年时间开挖环城水道，即今日的涛河。\n村民相信水神，下水或用水前会先请求宽恕。",
    "en":"A small stream about 2 km from the village and its main water for homes and fields. Legend says Luang Si Nakhon Tao spent three years digging the moat around the town, now called the Tao stream.\nVillagers believe in water spirits and ask their pardon before swimming or drawing water."}',
- 15.5240,103.3945,'ตลอดวัน',30,'{nature,legend,wetland}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ');
+ 15.5240,103.3945,'{"th":"ตลอดวัน","zh":"全天","en":"All day"}',30,'{nature,legend,wetland}','ข้อเสนอโครงการ FF 2569; พิกัดโดยประมาณ');
 
 INSERT INTO routes(name, description, place_ids, minutes) VALUES
 ('{"th":"เส้นทางตำนานเมืองเตา ครึ่งวัน","zh":"孟涛传说半日路线","en":"Half-day Mueang Tao legend route"}',
@@ -153,7 +153,7 @@ INSERT INTO routes(name, description, place_ids, minutes) VALUES
 -- Lunar-calendar dates move every year; the community announces the exact day (survey item A4).
 INSERT INTO events(title, description, preparation, starts_at, ends_at, place_id, source) VALUES
 ('{"th":"งานบวงสรวงและเฉลิมฉลองเจ้าพ่อศรีนครเตา","zh":"西那空涛神祭祀庆典","en":"Annual offering festival of Chao Pho Si Nakhon Tao"}',
- '{"th":"งานประจำปีในเดือน 4 ตามจันทรคติ ชาวบ้านเมืองเตาและผู้ศรัทธาจากทั่วทุ่งกุลาร้องไห้ร่วมบวงสรวงและขอพร วันที่แสดงเป็นวันโดยประมาณ วันที่แน่นอนประกาศโดยชุมชน","zh":"每年农历四月举行，孟涛村民和古拉龙海各地信众共同祭祀祈福。所示日期为估计日期，确切日期由社区公布。","en":"Held each fourth lunar month, when villagers and believers from across Thung Kula make offerings and ask for blessings. The date shown is an estimate; the community announces the exact day."}',
+ '{"th":"งานประจำปีในเดือน 4 ตามจันทรคติ ชาวบ้านเมืองเตาและผู้ศรัทธาจากทั่วทุ่งกุลาร้องไห้ร่วมบวงสรวงและขอพร วันที่แสดงเป็นวันโดยประมาณ วันที่แน่นอนประกาศโดยชุมชน","zh":"每年泰历四月举行，孟涛村民和古拉龙海各地信众共同祭祀祈福。所示日期为估计日期，确切日期由社区公布。","en":"Held each fourth lunar month, when villagers and believers from across Thung Kula make offerings and ask for blessings. The date shown is an estimate; the community announces the exact day."}',
  '{"th":"แต่งกายสุภาพ เตรียมดอกไม้ ธูป เทียน","zh":"穿着得体，准备鲜花香烛","en":"Dress modestly; bring flowers, incense and candles"}',
  '2027-03-06 08:00+07','2027-03-07 17:00+07',(SELECT id FROM places WHERE code='P-001'),'ข้อเสนอโครงการ FF 2569 หมวด 6'),
 ('{"th":"พิธีขอฝนก่อนฤดูทำนา","zh":"插秧季前祈雨仪式","en":"Rain-calling rite before planting"}',
@@ -174,7 +174,7 @@ INSERT INTO faq(category, question, answer, doc_code) VALUES
 ('history','{"th":"ทำไมเรียกว่าเมืองเตา","zh":"为什么叫孟涛？","en":"Why is it called Mueang Tao?"}',
  '{"th":"\"เตา\" หมายถึงเตาถลุงเหล็ก ชุมชนมีหลักฐานการถลุงเหล็กสมัยก่อนประวัติศาสตร์ที่หนองเตาเหล็ก ทางทิศตะวันตกเฉียงใต้ของหมู่บ้าน","zh":"“涛”意为炼铁炉。村庄西南方的铁炉塘有史前炼铁的证据。","en":"Tao means an iron-smelting furnace; prehistoric iron working is evident at Nong Tao Lek, south-west of the village."}','K-002'),
 ('ritual','{"th":"งานประจำปีของเจ้าพ่อจัดเมื่อไร","zh":"神祠的年度庆典什么时候举行？","en":"When is the annual festival?"}',
- '{"th":"จัดในเดือน 4 ตามจันทรคติของทุกปี วันที่แน่นอนประกาศโดยชุมชน","zh":"每年农历四月举行，确切日期由社区公布。","en":"Every year in the fourth lunar month; the community announces the exact date."}','K-011'),
+ '{"th":"จัดในเดือน 4 ตามจันทรคติของทุกปี วันที่แน่นอนประกาศโดยชุมชน","zh":"每年泰历四月举行，确切日期由社区公布。","en":"Every year in the fourth lunar month; the community announces the exact date."}','K-011'),
 ('ritual','{"th":"ต้องเตรียมอะไรไปไหว้เจ้าพ่อ","zh":"祭拜需要准备什么？","en":"What should I bring to pay respect?"}',
  '{"th":"แต่งกายสุภาพ เตรียมดอกไม้ ธูป เทียน และอธิษฐานด้วยความสงบ","zh":"穿着得体，准备鲜花、香和蜡烛，安静地祈祷。","en":"Dress modestly, bring flowers, incense and candles, and pray quietly."}','K-014');
 

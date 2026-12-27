@@ -54,3 +54,51 @@ func TestDriveIsFasterThanWalk(t *testing.T) {
 		t.Fatal("drive should be faster")
 	}
 }
+
+// village mirrors the real data: many shrines, one market, nothing for "stay".
+func village() []Place {
+	ps := []Place{
+		{ID: 1, Category: "sacred", Lat: 15.5090, Lon: 103.3793, VisitMinutes: 40, Tags: []string{"sacred", "legend"}},
+		{ID: 9, Category: "culture", Lat: 15.5115, Lon: 103.3876, VisitMinutes: 50, Tags: []string{"food", "market"}},
+	}
+	for i := range 8 {
+		ps = append(ps, Place{ID: int64(20 + i), Category: "sacred", Lat: 15.508 + float64(i)*0.0004, Lon: 103.379 + float64(i%3)*0.001, VisitMinutes: 15, Tags: []string{"shrine"}})
+	}
+	return ps
+}
+
+func TestFoodPlanIsNotFilledWithShrines(t *testing.T) {
+	p := Build(village(), Request{Interests: []string{"food"}, Minutes: 360, Mode: "drive"})
+	if len(p.Stops) != 2 || p.Stops[0].Place.ID != 1 || p.Stops[1].Place.ID != 9 {
+		t.Fatalf("want main shrine then market, got %+v", p.Stops)
+	}
+}
+
+func TestEveryInterestGetsAStopBeforeRepeats(t *testing.T) {
+	p := Build(village(), Request{Interests: []string{"sacred", "food"}, Minutes: 100, Mode: "drive"})
+	found := false
+	for _, s := range p.Stops {
+		found = found || s.Place.ID == 9
+	}
+	if !found || p.TotalMinutes > 100 {
+		t.Fatalf("market missing or over budget (%d min): %+v", p.TotalMinutes, p.Stops)
+	}
+}
+
+func TestReportsInterestsItCannotServe(t *testing.T) {
+	p := Build(village(), Request{Interests: []string{"stay", "food"}, Minutes: 60, Mode: "drive"})
+	if len(p.Missing) != 1 || p.Missing[0] != "stay" {
+		t.Fatalf("missing: %v", p.Missing)
+	}
+	if len(p.NoTime) != 1 || p.NoTime[0] != "food" {
+		t.Fatalf("no time: %v", p.NoTime)
+	}
+}
+
+func TestFarStartIsIgnored(t *testing.T) {
+	lat, lon := 13.75, 100.5 // Bangkok
+	p := Build(village(), Request{Interests: []string{"sacred"}, Minutes: 120, Mode: "drive", StartLat: &lat, StartLon: &lon})
+	if len(p.Stops) < 2 || p.Stops[0].TravelMin != 0 {
+		t.Fatalf("planning from home must still give a plan: %+v", p.Stops)
+	}
+}

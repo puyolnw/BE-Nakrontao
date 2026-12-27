@@ -11,8 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/reclover/sinakhontao/internal/httpx"
@@ -61,7 +63,7 @@ func (s *Service) Require(roles ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Header.Get("X-Requested-With") != "fetch" {
-				httpx.WriteError(w, r, httpx.Forbidden())
+				httpx.WriteError(w, r, httpx.MissingHeader())
 				return
 			}
 			c, err := r.Cookie(cookieName)
@@ -74,8 +76,12 @@ func (s *Service) Require(roles ...string) func(http.Handler) http.Handler {
 				SELECT u.id, u.email, u.name, u.role, u.active FROM sessions s JOIN users u ON u.id = s.user_id
 				WHERE s.token_hash = $1 AND s.expires_at > now() AND u.active`, hashToken(c.Value)).
 				Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Active)
-			if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
 				httpx.WriteError(w, r, httpx.Unauthorized())
+				return
+			}
+			if err != nil { // a database hiccup must not sign anybody out
+				httpx.WriteError(w, r, err)
 				return
 			}
 			if len(roles) > 0 && !hasRole(u.Role, roles) {
@@ -98,7 +104,7 @@ func hasRole(role string, allowed []string) bool {
 
 func (s *Service) Login(w http.ResponseWriter, r *http.Request) error {
 	if r.Header.Get("X-Requested-With") != "fetch" {
-		return httpx.Forbidden() // blocks login CSRF from cross-site forms
+		return httpx.MissingHeader() // blocks login CSRF from cross-site forms
 	}
 	var in struct {
 		Email    string `json:"email"`
@@ -165,11 +171,16 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	if r.Header.Get("X-Requested-With") != "fetch" {
-		return httpx.Forbidden()
+		return httpx.MissingHeader()
 	}
 	if c, err := r.Cookie(cookieName); err == nil {
-		if _, err := s.DB.Exec(r.Context(), `DELETE FROM sessions WHERE token_hash=$1`, hashToken(c.Value)); err != nil {
+		var uid int64
+		err := s.DB.QueryRow(r.Context(), `DELETE FROM sessions WHERE token_hash=$1 RETURNING user_id`, hashToken(c.Value)).Scan(&uid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if err == nil {
+			Audit(r.Context(), s.DB, uid, "logout", "user", uid, nil)
 		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/api", MaxAge: -1,
@@ -196,6 +207,9 @@ func (s *Service) ChangePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !VerifyPassword(hash, in.Current) {
 		return httpx.BadRequest("current password is incorrect")
+	}
+	if in.New == in.Current {
+		return httpx.BadRequest("new password must differ")
 	}
 	nh, err := HashPassword(in.New)
 	if err != nil {
@@ -242,8 +256,11 @@ func (in *userInput) validate(create bool) error {
 	if !strings.Contains(in.Email, "@") || len(in.Email) > 200 {
 		return httpx.BadRequest("invalid email")
 	}
-	if in.Name == "" || len(in.Name) > 200 {
+	if in.Name == "" {
 		return httpx.BadRequest("name is required")
+	}
+	if utf8.RuneCountInString(in.Name) > 100 {
+		return httpx.BadRequest("name is too long")
 	}
 	if in.Role != "admin" && in.Role != "editor" {
 		return httpx.BadRequest("role must be admin or editor")
@@ -296,27 +313,52 @@ func (s *Service) UpdateUser(w http.ResponseWriter, r *http.Request) error {
 	if id == me.ID && (!active || in.Role != "admin") {
 		return httpx.BadRequest("you cannot demote or suspend yourself")
 	}
-	tag, err := s.DB.Exec(r.Context(), `UPDATE users SET email=$2, name=$3, role=$4, active=$5 WHERE id=$1`,
-		id, in.Email, in.Name, in.Role, active)
+	// Everything is checked before anything is written, and it is written in one go.
+	var hash *string
+	if in.Password != "" {
+		h, err := HashPassword(in.Password)
+		if err != nil {
+			return httpx.BadRequest(err.Error())
+		}
+		hash = &h
+	}
+	tx, err := s.DB.Begin(r.Context())
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(r.Context())
+	tag, err := tx.Exec(r.Context(), `UPDATE users SET email=$2, name=$3, role=$4, active=$5, password_hash=coalesce($6, password_hash),
+		failed_logins = CASE WHEN $6::text IS NULL THEN failed_logins ELSE 0 END,
+		locked_until = CASE WHEN $6::text IS NULL THEN locked_until END WHERE id=$1`,
+		id, in.Email, in.Name, in.Role, active, hash)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" {
+		return httpx.Conflict("conflict", "email already exists")
+	}
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return httpx.NotFound()
 	}
-	if in.Password != "" {
-		hash, err := HashPassword(in.Password)
-		if err != nil {
-			return httpx.BadRequest(err.Error())
+	if !active || hash != nil {
+		// The browser making the change stays signed in when an admin resets their own password.
+		var keep []byte
+		if c, err := r.Cookie(cookieName); err == nil {
+			keep = hashToken(c.Value)
 		}
-		if _, err := s.DB.Exec(r.Context(), `UPDATE users SET password_hash=$2, failed_logins=0, locked_until=NULL WHERE id=$1`, id, hash); err != nil {
+		if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2`, id, keep); err != nil {
 			return err
 		}
 	}
-	if !active || in.Password != "" {
-		s.DB.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id)
+	if err := tx.Commit(r.Context()); err != nil {
+		return err
 	}
-	Audit(r.Context(), s.DB, me.ID, "update", "user", id, map[string]any{"role": in.Role, "active": active})
+	action := "update"
+	if hash != nil {
+		action = "reset_password"
+	}
+	Audit(r.Context(), s.DB, me.ID, action, "user", id, map[string]any{"email": in.Email, "role": in.Role, "active": active})
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
