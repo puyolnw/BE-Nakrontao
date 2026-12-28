@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -181,7 +182,8 @@ func (h *Handler) TrackEvent(w http.ResponseWriter, r *http.Request) error {
 
 // ---- admin ----
 
-func dateRange(r *http.Request) (time.Time, time.Time) {
+// DateRange reads ?from and ?to (Thai dates, both included); the default is the last 30 days.
+func DateRange(r *http.Request) (time.Time, time.Time) {
 	y, m, d := time.Now().In(httpx.Bangkok).Date()
 	to := time.Date(y, m, d+1, 0, 0, 0, 0, httpx.Bangkok) // exclusive: the end of today
 	from := to.AddDate(0, 0, -30)
@@ -227,7 +229,7 @@ const placeViews = `FROM page_views v JOIN places p ON v.path = '/places/' || p.
 	WHERE p.deleted_at IS NULL AND v.created_at >= $1 AND v.created_at < $2`
 
 func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) error {
-	from, to := dateRange(r)
+	from, to := DateRange(r)
 	out := map[string]any{"from": from.Format("2006-01-02"), "to": to.AddDate(0, 0, -1).Format("2006-01-02")}
 
 	var totals struct {
@@ -311,7 +313,7 @@ type questionStat struct {
 }
 
 func (h *Handler) surveyStats(r *http.Request) ([]questionStat, error) {
-	from, to := dateRange(r)
+	from, to := DateRange(r)
 	rows, err := h.DB.Query(r.Context(), `
 		SELECT q.id, q.section, q.text, coalesce(array_agg((a.value)::int) FILTER (WHERE a.value IS NOT NULL), '{}')
 		FROM survey_questions q
@@ -353,7 +355,7 @@ func (h *Handler) SurveyReport(w http.ResponseWriter, r *http.Request) error {
 
 // SurveyComments lists the newest free-text suggestions in the date range (admins only, like the raw export).
 func (h *Handler) SurveyComments(w http.ResponseWriter, r *http.Request) error {
-	from, to := dateRange(r)
+	from, to := DateRange(r)
 	rows, err := h.DB.Query(r.Context(), `SELECT id, created_at, lang, comment FROM survey_responses
 		WHERE created_at >= $1 AND created_at < $2 AND btrim(comment) <> '' ORDER BY id DESC LIMIT 200`, from, to)
 	if err != nil {
@@ -379,7 +381,7 @@ var exportKinds = map[string]bool{"survey": true, "survey-summary": true, "chat"
 
 // Export streams CSV (UTF-8 with BOM so Excel opens Thai/Chinese correctly) — scope 8.7 / 9.10.
 func (h *Handler) Export(w http.ResponseWriter, r *http.Request) error {
-	from, to := dateRange(r)
+	from, to := DateRange(r)
 	kind := r.PathValue("kind")
 	u := auth.FromContext(r.Context())
 	// Raw survey comments and chat questions are personal research data: admins only.
@@ -402,7 +404,7 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		cw := startCSV(w, kind, []string{"รหัสข้อ", "ด้าน", "คำถาม", "จำนวนผู้ตอบ", "ค่าเฉลี่ย", "S.D.", "ระดับ", "ตอบ 1", "ตอบ 2", "ตอบ 3", "ตอบ 4", "ตอบ 5"})
+		cw := StartCSV(w, kind, []string{"รหัสข้อ", "ด้าน", "คำถาม", "จำนวนผู้ตอบ", "ค่าเฉลี่ย", "S.D.", "ระดับ", "ตอบ 1", "ตอบ 2", "ตอบ 3", "ตอบ 4", "ตอบ 5"})
 		for _, s := range stats {
 			cw.Write([]string{strconv.FormatInt(s.ID, 10), s.Section, httpx.CSVSafe(s.Text["th"]), strconv.Itoa(s.N),
 				fmt.Sprintf("%.2f", s.Mean), fmt.Sprintf("%.2f", s.SD), s.Level,
@@ -433,7 +435,7 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer rows.Close()
-	cw := startCSV(w, kind, header)
+	cw := StartCSV(w, kind, header)
 	for rows.Next() {
 		vals := make([]string, len(header))
 		ptrs := make([]any, len(header))
@@ -477,7 +479,7 @@ func (h *Handler) exportSurvey(w http.ResponseWriter, r *http.Request, from, to 
 		ids[i] = q.ID
 		header = append(header, fmt.Sprintf("ข้อ %d %s", i+1, httpx.CSVSafe(q.Text)))
 	}
-	cw := startCSV(w, "survey", append(header, "ความคิดเห็น"))
+	cw := StartCSV(w, "survey", append(header, "ความคิดเห็น"))
 	for rows.Next() {
 		var id, at, lang, comment string
 		var who, ans map[string]any
@@ -506,7 +508,8 @@ func surveyRow(rec []string, who, ans map[string]any, questionIDs []string, comm
 	return append(rec, httpx.CSVSafe(comment))
 }
 
-func startCSV(w http.ResponseWriter, name string, header []string) *csv.Writer {
+// StartCSV begins a download that Excel opens with the right characters.
+func StartCSV(w http.ResponseWriter, name string, header []string) *csv.Writer {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.csv"`, name, time.Now().In(httpx.Bangkok).Format("20060102")))
 	w.Write([]byte("\xEF\xBB\xBF"))
@@ -530,11 +533,11 @@ func (h *Handler) AuditLog(w http.ResponseWriter, r *http.Request) error {
 
 // Settings: small key/value store for project name, logo, contact, privacy text (scope 1.4).
 
-var settingKeys = map[string]bool{"site": true, "privacy": true, "consent": true}
+var settingKeys = map[string]bool{"site": true, "privacy": true, "consent": true, "feedback": true}
 
 func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) error {
 	var out json.RawMessage
-	if err := h.DB.QueryRow(r.Context(), `SELECT coalesce(jsonb_object_agg(key, value), '{}') FROM site_settings`).Scan(&out); err != nil {
+	if err := h.DB.QueryRow(r.Context(), `SELECT coalesce(jsonb_object_agg(key, value), '{}') FROM site_settings WHERE key NOT IN ('ai_credit', 'ai_mode')`).Scan(&out); err != nil {
 		return err
 	}
 	if !h.Survey { // the questionnaire is off: neither its link nor its consent text belongs on the public site
@@ -585,6 +588,14 @@ func (h *Handler) PutSettings(w http.ResponseWriter, r *http.Request) error {
 	if len(site)+len(privacy)+len(consent) > 300_000 {
 		return httpx.BadRequest("setting too large")
 	}
+	// What changes is worked out first, for the edit history.
+	var changed []string
+	if err := h.DB.QueryRow(r.Context(), `WITH old AS (SELECT coalesce((SELECT value FROM site_settings WHERE key='site'), '{}') site,
+			(SELECT value FROM site_settings WHERE key='privacy') privacy)
+		SELECT ARRAY(SELECT e.key FROM old, jsonb_each($1::jsonb) e WHERE coalesce(old.site->e.key, 'null') IS DISTINCT FROM e.value AND NOT (old.site->e.key IS NULL AND e.value IN ('""','null','{}'))
+			UNION ALL SELECT 'privacy' FROM old WHERE old.privacy IS DISTINCT FROM $2::jsonb)`, site, privacy).Scan(&changed); err != nil {
+		return err
+	}
 	// Settings this page does not show are kept.
 	if _, err := h.DB.Exec(r.Context(), `INSERT INTO site_settings(key, value) VALUES ('site',$1::jsonb),('privacy',$2::jsonb),('consent',$3::jsonb)
 		ON CONFLICT (key) DO UPDATE SET value = CASE WHEN EXCLUDED.key = 'site' THEN site_settings.value || EXCLUDED.value WHEN EXCLUDED.value = 'null' THEN site_settings.value ELSE EXCLUDED.value END`,
@@ -592,9 +603,14 @@ func (h *Handler) PutSettings(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if u := auth.FromContext(r.Context()); u != nil {
-		auth.Audit(r.Context(), h.DB, u.ID, "update", "setting:site", 0, nil)
+		auth.Audit(r.Context(), h.DB, u.ID, "update", "setting:site", 0, map[string]any{"fields": append([]string{}, changed...)})
 	}
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func webURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && len(s) <= 1000 && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil
 }
 
 func (h *Handler) PutSetting(w http.ResponseWriter, r *http.Request) error {
@@ -606,15 +622,30 @@ func (h *Handler) PutSetting(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(w, r, &v); err != nil {
 		return err
 	}
+	if key == "feedback" { // the evaluation form's address; empty takes it off the site
+		link, _ := v["url"].(string)
+		if link = strings.TrimSpace(link); link != "" && !webURL(link) {
+			return httpx.BadRequest("ลิงก์แบบประเมินไม่ถูกต้อง ต้องขึ้นต้นด้วย https:// และยาวไม่เกิน 1,000 ตัวอักษร")
+		}
+		v = map[string]any{"url": link}
+	}
 	b, _ := json.Marshal(v)
+	var same bool
+	if err := h.DB.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM site_settings WHERE key=$1 AND value=$2::jsonb)`, key, b).Scan(&same); err != nil {
+		return err
+	}
 	if len(b) > 100_000 {
 		return httpx.BadRequest("setting too large")
 	}
 	if _, err := h.DB.Exec(r.Context(), `INSERT INTO site_settings(key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, key, b); err != nil {
 		return err
 	}
-	if u := auth.FromContext(r.Context()); u != nil {
-		auth.Audit(r.Context(), h.DB, u.ID, "update", "setting:"+key, 0, nil)
+	if u := auth.FromContext(r.Context()); u != nil && !same {
+		var detail any
+		if key == "feedback" {
+			detail = map[string]any{"link": v["url"]}
+		}
+		auth.Audit(r.Context(), h.DB, u.ID, "update", "setting:"+key, 0, detail)
 	}
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

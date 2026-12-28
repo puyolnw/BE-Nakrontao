@@ -64,3 +64,21 @@ func TestTranslateValidation(t *testing.T) {
 		t.Fatal("expected error for unsupported source_lang")
 	}
 }
+
+// Shapes that models have really sent back.
+func TestParseShapes(t *testing.T) {
+	src := map[string]string{"question": "x"}
+	for _, raw := range []string{
+		`{"question":{"en":"Where?"}}`,
+		`{"fields":{"question":{"en":"Where?"}}}`,
+		`{"translations":{"question":{"en":"Where?"}}}`,
+		`{"fields":{"question":{"en":"Where?"}},"source_lang":"th"}`,
+		`{"en":{"question":"Where?"}}`,
+		`{"question":"Where?"}`,
+	} {
+		out, err := parseJSONResponse(raw, src, []string{"en"})
+		if err != nil || out["question"]["en"] != "Where?" {
+			t.Errorf("%s: %v %v", raw, out, err)
+		}
+	}
+}

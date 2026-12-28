@@ -20,13 +20,18 @@ import (
 	"github.com/reclover/sinakhontao/internal/content"
 	"github.com/reclover/sinakhontao/internal/db"
 	"github.com/reclover/sinakhontao/internal/eval"
+	"github.com/reclover/sinakhontao/internal/geo"
 	"github.com/reclover/sinakhontao/internal/httpx"
 	"github.com/reclover/sinakhontao/internal/insights"
 	"github.com/reclover/sinakhontao/internal/media"
 	"github.com/reclover/sinakhontao/internal/rag"
 	"github.com/reclover/sinakhontao/internal/recommend"
 	"github.com/reclover/sinakhontao/internal/translate"
+	"github.com/reclover/sinakhontao/internal/usage"
 )
+
+// translateTokens leaves room for a long article in two languages at once.
+const translateTokens = 16384
 
 func main() {
 	seed := flag.String("seed", os.Getenv("SEED_FILE"), "path to a SQL file to load once after migrating (demo data); default $SEED_FILE")
@@ -79,25 +84,43 @@ func run(seedFile string) error {
 		}
 	}
 
+	choice := &rag.Choice{}
+	use := &usage.Handler{DB: pool, DailyCap: cfg.ChatDailyCap, Choice: choice, FreeModel: cfg.LLMFreeModel}
 	var embedder rag.Embedder = rag.HashEmbedder{}
 	minVec := 0.0 // offline embedder: keyword evidence required
 	if cfg.EmbedURL != "" && cfg.EmbedKey != "" {
-		embedder = &rag.OpenAIEmbedder{URL: cfg.EmbedURL, Key: cfg.EmbedKey, Model: cfg.EmbedModel}
+		embedder = &rag.OpenAIEmbedder{URL: cfg.EmbedURL, Key: cfg.EmbedKey, Model: cfg.EmbedModel, Meter: use.Meter(usage.Search)}
 		minVec = cfg.EmbedMinSim
 	}
-	var llm rag.LLM = rag.Extractive{}
+	var llm, translator rag.LLM = rag.Extractive{}, rag.Extractive{}
+	use.Model = llm.Name()
 	switch {
 	case cfg.LLMKey != "":
-		llm = &rag.OpenAICompat{URL: cfg.LLMURL, Key: cfg.LLMKey, Model: cfg.LLMModel}
+		llm = &rag.OpenAICompat{URL: cfg.LLMURL, Key: cfg.LLMKey, Model: cfg.LLMModel, Pick: choice.PaidModel, Meter: use.Meter(usage.Chat)}
+		translator = &rag.OpenAICompat{URL: cfg.LLMURL, Key: cfg.LLMKey, Model: cfg.LLMModel, Pick: choice.PaidModel, MaxTokens: translateTokens, Meter: use.Meter(usage.Translate)}
+		use.Model = cfg.LLMModel
+		if cfg.LLMFreeKey != "" {
+			free := func(kind string, maxTokens int) rag.LLM {
+				return &rag.OpenAICompat{URL: cfg.LLMURL, Key: cfg.LLMFreeKey, Model: cfg.LLMFreeModel, Pick: choice.FreeModel, Free: true, MaxTokens: maxTokens, Meter: use.Meter(kind)}
+			}
+			llm = &rag.Switch{Free: free(usage.Chat, 0), Paid: llm, Choice: choice}
+			translator = &rag.Switch{Free: free(usage.Translate, translateTokens), Paid: translator, Choice: choice, FreeTimeout: 35 * time.Second}
+			use.HasFree = true
+		}
 	case cfg.AnthropicKey != "":
-		llm = &rag.Anthropic{Key: cfg.AnthropicKey, Model: cfg.AnthropicModel}
+		llm = &rag.Anthropic{Key: cfg.AnthropicKey, Model: cfg.AnthropicModel, Meter: use.Meter(usage.Chat)}
+		translator = &rag.Anthropic{Key: cfg.AnthropicKey, Model: cfg.AnthropicModel, Meter: use.Meter(usage.Translate)}
+		use.Model = cfg.AnthropicModel
+	}
+	if err := use.LoadMode(ctx); err != nil {
+		return err
 	}
 	slog.Info("ai providers", "embedder", embedder.Name(), "llm", llm.Name())
 
 	ragSvc := &rag.Service{
 		DB: pool, Retriever: &rag.Retriever{DB: pool, Embedder: embedder}, LLM: llm, Salt: cfg.IPHashSalt, MinVecSim: minVec,
 		PerClient: httpx.NewLimiter(cfg.ChatPerMinute, cfg.ChatPerMinute), Daily: httpx.NewDailyCap(cfg.ChatDailyCap),
-		ClientDaily: httpx.NewKeyedDailyCap(cfg.ChatPerClientDaily),
+		ClientDaily: httpx.NewKeyedDailyCap(cfg.ChatPerClientDaily), TurnedAway: use.TurnedAway,
 	}
 	if err := ragSvc.Reindex(ctx); err != nil {
 		slog.Error("initial reindex failed", "err", err)
@@ -162,12 +185,18 @@ func run(seedFile string) error {
 	mux.Handle("PUT /api/v1/admin/users/{id}", admin(w(authSvc.UpdateUser)))
 	mux.Handle("PUT /api/v1/admin/settings", admin(w(ins.PutSettings)))
 	mux.Handle("PUT /api/v1/admin/settings/{key}", admin(w(ins.PutSetting)))
+	mux.Handle("GET /api/v1/admin/ai-usage", admin(w(use.Get)))
+	mux.Handle("GET /api/v1/admin/ai-usage/report", admin(w(use.Report)))
+	mux.Handle("GET /api/v1/admin/ai-usage/export/{kind}", admin(w(use.Export)))
+	mux.Handle("PUT /api/v1/admin/ai-usage/mode", admin(w(use.PutMode)))
+	mux.Handle("PUT /api/v1/admin/ai-usage/credit", admin(w(use.PutCredit)))
 	mux.Handle("GET /api/v1/admin/audit", admin(w(ins.AuditLog)))
 	mux.Handle("POST /api/v1/admin/upload", editor(w(med.Upload)))
 	mux.Handle("POST /api/v1/admin/upload-video", editor(w(med.UploadVideo)))
 	mux.Handle("POST /api/v1/admin/reindex", admin(w(ragSvc.ReindexHandler)))
-	tr := &translate.Handler{LLM: llm, Limiter: httpx.NewLimiter(20, 10)}
+	tr := &translate.Handler{LLM: translator, Limiter: httpx.NewLimiter(20, 10)}
 	mux.Handle("POST /api/v1/admin/translate", editor(w(tr.Translate)))
+	mux.Handle("POST /api/v1/admin/geo", editor(w(geo.New(pool).Find)))
 	mux.Handle("GET /api/v1/admin/dashboard", editor(w(ins.Dashboard)))
 	if cfg.SurveyEnabled {
 		mux.Handle("GET /api/v1/survey", w(ins.SurveyQuestions))
@@ -219,7 +248,7 @@ var pages = map[string]bool{"": true, "about": true, "admin": true, "articles": 
 	"guide": true, "history": true, "index.html": true, "places": true, "plan": true, "survey": true, "visit": true, "wish": true}
 
 // adminPages are the segments under /admin.
-var adminPages = map[string]bool{"": true, "account": true, "audit": true, "c": true, "eval": true, "login": true, "settings": true, "survey": true, "users": true}
+var adminPages = map[string]bool{"": true, "account": true, "ai-usage": true, "audit": true, "c": true, "eval": true, "feedback": true, "login": true, "settings": true, "survey": true, "users": true}
 
 // switchedOff holds pages that exist in the app but are disabled by configuration; set once at start.
 var switchedOff = map[string]bool{}

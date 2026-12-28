@@ -298,14 +298,17 @@ func (res *Resource[T]) update(w http.ResponseWriter, r *http.Request) error {
 		stamp = "updated_at"
 	}
 	var at time.Time
-	err = res.DB.QueryRow(r.Context(), fmt.Sprintf(`UPDATE %s SET %s WHERE %s RETURNING %s`, res.Table, set, cond, stamp), args...).Scan(&at)
+	var fields []string
+	err = res.DB.QueryRow(r.Context(), fmt.Sprintf(`WITH old AS (SELECT to_jsonb(o) AS j FROM %[1]s o WHERE o.id=$1)
+		UPDATE %[1]s SET %[2]s WHERE %[3]s RETURNING %[4]s, ARRAY(SELECT e.key FROM old, jsonb_each(old.j) e
+			WHERE e.value IS DISTINCT FROM to_jsonb(%[1]s) -> e.key AND e.key <> 'updated_at' ORDER BY e.key)`, res.Table, set, cond, stamp), args...).Scan(&at, &fields)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return res.whyNot(r, id)
 	}
 	if err != nil {
 		return mapPgError(err)
 	}
-	res.changed(r, "update", id)
+	res.changed(r, "update", id, fields...)
 	return httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "updated_at": at})
 }
 
@@ -370,6 +373,7 @@ func (res *Resource[T]) delete(w http.ResponseWriter, r *http.Request) error {
 		q = fmt.Sprintf(`UPDATE %s SET deleted_at = now() WHERE id=$1 AND deleted_at IS NULL`, res.Table)
 		action = "trash"
 	}
+	name := res.nameOf(r, id) // before a permanent delete takes it away
 	tag, err := res.DB.Exec(r.Context(), q, id)
 	if err != nil {
 		return mapPgError(err)
@@ -377,7 +381,7 @@ func (res *Resource[T]) delete(w http.ResponseWriter, r *http.Request) error {
 	if tag.RowsAffected() == 0 {
 		return httpx.NotFound()
 	}
-	res.changed(r, action, id)
+	res.changedNamed(r, action, id, name)
 	return httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "permanent": permanent})
 }
 
@@ -397,9 +401,24 @@ func (res *Resource[T]) restore(w http.ResponseWriter, r *http.Request) error {
 	return httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (res *Resource[T]) changed(r *http.Request, action string, id int64) {
+// nameOf is the item's Thai title, for the edit history.
+func (res *Resource[T]) nameOf(r *http.Request, id int64) (name string) {
+	res.DB.QueryRow(r.Context(), fmt.Sprintf(`SELECT left(coalesce(j->'title'->>'th', j->'name'->>'th', j->'question'->>'th', ''), 120)
+		FROM (SELECT to_jsonb(t) AS j FROM %s t WHERE t.id=$1) x`, res.Table), id).Scan(&name)
+	return name
+}
+
+func (res *Resource[T]) changed(r *http.Request, action string, id int64, fields ...string) {
+	res.changedNamed(r, action, id, res.nameOf(r, id), fields...)
+}
+
+func (res *Resource[T]) changedNamed(r *http.Request, action string, id int64, name string, fields ...string) {
 	if u := auth.FromContext(r.Context()); u != nil {
-		auth.Audit(r.Context(), res.DB, u.ID, action, res.Name, id, nil)
+		detail := map[string]any{"name": name}
+		if len(fields) > 0 {
+			detail["fields"] = fields
+		}
+		auth.Audit(r.Context(), res.DB, u.ID, action, res.Name, id, detail)
 	}
 	if res.OnChange != nil {
 		res.OnChange(r.Context(), id)

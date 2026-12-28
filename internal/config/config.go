@@ -19,6 +19,8 @@ type Config struct {
 	LLMURL         string // OpenAI-compatible /chat/completions endpoint
 	LLMKey         string
 	LLMModel       string
+	LLMFreeKey     string // key of a project without billing; same endpoint. Empty: no free account
+	LLMFreeModel   string
 	EmbedURL       string // OpenAI-compatible /v1/embeddings endpoint
 	EmbedKey       string
 	EmbedModel     string
@@ -48,6 +50,8 @@ func Load() (Config, error) {
 		LLMURL:                 env("LLM_URL", "https://api.groq.com/openai/v1/chat/completions"),
 		LLMKey:                 os.Getenv("LLM_KEY"),
 		LLMModel:               env("LLM_MODEL", "openai/gpt-oss-120b"),
+		LLMFreeKey:             os.Getenv("LLM_FREE_KEY"),
+		LLMFreeModel:           env("LLM_FREE_MODEL", "gemini-3.5-flash-lite"),
 		EmbedURL:               os.Getenv("EMBED_URL"),
 		EmbedKey:               os.Getenv("EMBED_API_KEY"),
 		EmbedModel:             env("EMBED_MODEL", "text-embedding-3-small"),

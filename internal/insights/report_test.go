@@ -9,7 +9,7 @@ import (
 
 // A visit at 00:01 Thai time on the 27th is still the 26th in UTC; it must count on the 27th.
 func TestDateRangeUsesThaiDays(t *testing.T) {
-	from, to := dateRange(httptest.NewRequest("GET", "/x?from=2026-12-27&to=2026-12-27", nil))
+	from, to := DateRange(httptest.NewRequest("GET", "/x?from=2026-12-27&to=2026-12-27", nil))
 	visit := time.Date(2026, 12, 26, 17, 1, 0, 0, time.UTC)
 	if visit.Before(from) || !visit.Before(to) {
 		t.Fatalf("visit %v not inside %v..%v", visit, from, to)

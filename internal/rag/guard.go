@@ -18,7 +18,7 @@ var piiPatterns = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`), "[email]"},
+	{regexp.MustCompile(`[A-Za-z0-9._%+-]+(?:@|\s?[(\[]\s?at\s?[)\]]\s?)[A-Za-z0-9.-]+\.[A-Za-z]{2,}`), "[email]"},
 	// LINE / WeChat handles, only when labelled with an id keyword or a colon so ordinary words survive.
 	{regexp.MustCompile(`(?i)(?:\b(?:line|wechat|weixin)|ไลน์|วีแชท|微信)(?:\s*(?:id|ไอดี)\s*[:：]?|\s*[:：])\s*[a-z0-9_.\-]{3,}`), "[contact]"},
 	// Thai national ID: 13 digits, optionally grouped 1-4-5-2-1.
