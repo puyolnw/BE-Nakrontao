@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const Dim = 256
@@ -171,11 +172,12 @@ func l2(v []float32) []float32 {
 type OpenAIEmbedder struct {
 	URL, Key, Model string
 	Client          *http.Client
+	Meter           Meter
 }
 
 func (e *OpenAIEmbedder) Name() string { return e.Model }
 
-func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) (vecs [][]float32, err error) {
 	body, _ := json.Marshal(map[string]any{"model": e.Model, "input": texts, "dimensions": Dim})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
 	if err != nil {
@@ -187,11 +189,17 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	if c == nil {
 		c = &http.Client{Timeout: 30 * time.Second}
 	}
+	call, status, start := Call{Model: e.Model, Embedding: true}, 0, time.Now()
+	defer func() {
+		call.Took, call.Err = time.Since(start), failure(err, status)
+		e.Meter.count(ctx, call)
+	}()
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("embedding api: status %d", resp.StatusCode)
 	}
@@ -200,11 +208,20 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
+		Usage struct {
+			Prompt int `json:"prompt_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	vecs := make([][]float32, len(texts))
+	call.In = out.Usage.Prompt
+	if call.In == 0 { // Gemini does not report it here: about two characters a token, on the high side
+		for _, t := range texts {
+			call.In += (utf8.RuneCountInString(t) + 1) / 2
+		}
+	}
+	vecs = make([][]float32, len(texts))
 	for _, d := range out.Data {
 		if d.Index < len(vecs) && len(d.Embedding) == Dim {
 			vecs[d.Index] = l2(d.Embedding)

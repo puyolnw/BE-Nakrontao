@@ -2,6 +2,7 @@ package rag
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,11 +21,12 @@ type LLM interface {
 type Anthropic struct {
 	Key, Model string
 	Client     *http.Client
+	Meter      Meter
 }
 
 func (a *Anthropic) Name() string { return a.Model }
 
-func (a *Anthropic) Complete(ctx context.Context, system, user string) (string, error) {
+func (a *Anthropic) Complete(ctx context.Context, system, user string) (text string, err error) {
 	body, _ := json.Marshal(map[string]any{
 		"model":      a.Model,
 		"max_tokens": 1536,
@@ -42,11 +44,17 @@ func (a *Anthropic) Complete(ctx context.Context, system, user string) (string, 
 	if c == nil {
 		c = &http.Client{Timeout: 60 * time.Second}
 	}
+	call, status, start := Call{Model: a.Model}, 0, time.Now()
+	defer func() {
+		call.Took, call.Err = time.Since(start), failure(err, status)
+		a.Meter.count(ctx, call)
+	}()
 	resp, err := c.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("anthropic api: status %d", resp.StatusCode)
 	}
@@ -55,10 +63,15 @@ func (a *Anthropic) Complete(ctx context.Context, system, user string) (string, 
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		Usage struct {
+			In  int `json:"input_tokens"`
+			Out int `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", err
 	}
+	call.In, call.Out = out.Usage.In, out.Usage.Out
 	var b strings.Builder
 	for _, c := range out.Content {
 		if c.Type == "text" {
@@ -71,18 +84,32 @@ func (a *Anthropic) Complete(ctx context.Context, system, user string) (string, 
 // OpenAICompat calls any OpenAI-compatible /chat/completions endpoint (Groq, OpenRouter, Ollama).
 type OpenAICompat struct {
 	URL, Key, Model string
-	Client          *http.Client
+	// Pick, when set, names the model chosen in the back office instead of Model.
+	Pick func() string
+	Free bool // Key belongs to the account that costs nothing
+	// MaxTokens limits one reply; 0 means 4096, enough for a chat answer.
+	MaxTokens int
+	Client    *http.Client
+	Meter     Meter
 }
 
-func (o *OpenAICompat) Name() string { return o.Model }
+func (o *OpenAICompat) Name() string {
+	if o.Pick != nil {
+		if m := o.Pick(); m != "" {
+			return m
+		}
+	}
+	return o.Model
+}
 
 // thinkBlock strips the reasoning some models inline in their answer.
 var thinkBlock = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
-func (o *OpenAICompat) Complete(ctx context.Context, system, user string) (string, error) {
+func (o *OpenAICompat) Complete(ctx context.Context, system, user string) (text string, err error) {
+	model := o.Name() // once: the choice may change while this request runs
 	req := map[string]any{
-		"model":       o.Model,
-		"max_tokens":  4096,
+		"model":       model,
+		"max_tokens":  cmp.Or(o.MaxTokens, 4096),
 		"temperature": 0.2,
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
@@ -91,7 +118,7 @@ func (o *OpenAICompat) Complete(ctx context.Context, system, user string) (strin
 	}
 	// Gemini "thinks" by default and the thinking counts against max_tokens, which cut answers off
 	// mid-sentence and made replies take over 10 s. Grounded answers need little reasoning.
-	if strings.HasPrefix(o.Model, "gemini") {
+	if strings.HasPrefix(model, "gemini") {
 		req["reasoning_effort"] = "low"
 	}
 	body, _ := json.Marshal(req)
@@ -105,11 +132,17 @@ func (o *OpenAICompat) Complete(ctx context.Context, system, user string) (strin
 	if c == nil {
 		c = &http.Client{Timeout: 60 * time.Second}
 	}
+	call, status, start := Call{Model: model, Free: o.Free}, 0, time.Now()
+	defer func() {
+		call.Took, call.Err = time.Since(start), failure(err, status)
+		o.Meter.count(ctx, call)
+	}()
 	resp, err := c.Do(hreq)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return "", ErrBusy // provider quota reached; the visitor can retry
 	}
@@ -122,10 +155,18 @@ func (o *OpenAICompat) Complete(ctx context.Context, system, user string) (strin
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+			Total      int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", err
 	}
+	// Gemini bills its thinking as output but reports it only in the total.
+	call.In, call.Out = out.Usage.Prompt, max(out.Usage.Completion, out.Usage.Total-out.Usage.Prompt)
+	call.Thinking = call.Out - out.Usage.Completion
 	if len(out.Choices) == 0 {
 		return "", nil
 	}

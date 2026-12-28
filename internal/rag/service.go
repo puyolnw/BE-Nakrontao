@@ -37,6 +37,8 @@ type Service struct {
 	PerClient   *httpx.Limiter
 	Daily       *httpx.DailyCap      // whole site, per UTC day
 	ClientDaily *httpx.KeyedDailyCap // one visitor, per UTC day
+	// TurnedAway, when set, counts questions refused for lack of capacity.
+	TurnedAway func(ctx context.Context, reason string)
 
 	indexMu   sync.Mutex
 	indexedAt time.Time            // database clock at the start of the last successful index
@@ -61,14 +63,26 @@ func (s *Service) acquire() (func(), bool) {
 	}
 }
 
+func (s *Service) turnAway(ctx context.Context, reason string) {
+	if s.TurnedAway != nil {
+		s.TurnedAway(ctx, reason)
+	}
+}
+
 type Answer struct {
 	ID        int64  `json:"id,omitempty"`
+	Lang      string `json:"lang,omitempty"` // the visitor's language, which may differ from the page's
 	Answer    string `json:"answer"`
 	Citations []Hit  `json:"citations"`
 	Related   []Hit  `json:"related,omitempty"` // an article to read next when none was cited
 	Retrieved []Hit  `json:"-"`                 // full ranked retrieval, used for research metrics
 	Refused   bool   `json:"refused"`
 	LatencyMS int    `json:"latency_ms"`
+	// Screened marks a fixed reply to a forbidden or sensitive question; RetrieveMS is the search's share of LatencyMS.
+	Screened   bool `json:"-"`
+	Partial    bool `json:"-"` // the articles lack the particular detail asked for
+	OffTopic   bool `json:"-"` // has nothing to do with the shrine or a visit
+	RetrieveMS int  `json:"-"`
 	// General marks an answer written without any source document, so the chat can label it.
 	General bool `json:"general,omitempty"`
 	// Suggestions are follow-up questions for the visitor chat; the research Ask path leaves them empty.
@@ -94,7 +108,7 @@ func (s *Service) ask(ctx context.Context, system string, mode Mode, lang, quest
 	if err != nil {
 		return Answer{}, err
 	}
-	a := Answer{Citations: hits, Retrieved: hits}
+	a := Answer{Citations: hits, Retrieved: hits, RetrieveMS: int(time.Since(start).Milliseconds())}
 	if a.Citations == nil {
 		a.Citations = []Hit{}
 	}
@@ -106,6 +120,7 @@ func (s *Service) ask(ctx context.Context, system string, mode Mode, lang, quest
 	var text string
 	release, ok := s.acquire()
 	if !ok {
+		s.turnAway(ctx, "busy")
 		return Answer{}, ErrBusy
 	}
 	defer release()
@@ -113,11 +128,12 @@ func (s *Service) ask(ctx context.Context, system string, mode Mode, lang, quest
 		text, err = s.LLM.Complete(ctx, system+"\n- No passages are given in this condition: answer from general knowledge, and say NO_ANSWER if unsure.",
 			"<lang>"+langName(lang)+"</lang>\n<question>"+escapeForPrompt(question)+"</question>")
 	} else {
-		text, err = s.LLM.Complete(ctx, system, buildPrompt(lang, question, hits))
+		text, err = s.complete(ctx, lang, system, buildPrompt(lang, question, hits))
 	}
 	if err != nil {
 		return Answer{}, err
 	}
+	text = upperMarks(text)
 	if text == "" || strings.Contains(text, "NO_ANSWER") {
 		a.Answer, a.Refused = refusals[lang], true
 	} else {
@@ -212,17 +228,20 @@ func (s *Service) Chat(w http.ResponseWriter, r *http.Request) error {
 	// PII never leaves for the LLM provider, and only the redacted text is logged.
 	question := RedactPII(in.Question)
 	in.Lang = detectLang(question, in.Lang)
+	tctx, tr := withTrace(r.Context())
 	var a Answer
 	if reply, ok := screen(in.Lang, question); ok {
-		a = Answer{Answer: reply, Refused: true}
+		a = Answer{Answer: reply, Refused: true, Screened: true}
 	} else {
 		if !s.ClientDaily.Allow(visitor) {
+			s.turnAway(tctx, "visitor_limit")
 			return &httpx.Error{Status: http.StatusTooManyRequests, Code: "daily_limit", Message: "daily question limit reached, please try tomorrow"}
 		}
 		if !s.Daily.Take() {
+			s.turnAway(tctx, "site_limit")
 			return &httpx.Error{Status: http.StatusServiceUnavailable, Code: "quota", Message: "daily AI quota reached, please try tomorrow"}
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(tctx, 60*time.Second)
 		defer cancel()
 		var err error
 		if a, err = s.chatAnswer(ctx, in.Lang, question); err != nil {
@@ -237,12 +256,16 @@ func (s *Service) Chat(w http.ResponseWriter, r *http.Request) error {
 	}
 	cites, _ := json.Marshal(a.Citations)
 	category := Classify(question)
+	used := tr.total()
+	a.Lang = in.Lang
 	if !a.Refused {
 		a.Topic = category
 	}
-	err := s.DB.QueryRow(r.Context(), `INSERT INTO chat_logs(session_id, lang, question, answer, citations, refused, category, latency_ms)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-		in.SessionID, in.Lang, question, RedactPII(a.Answer), cites, a.Refused, category, a.LatencyMS).Scan(&a.ID)
+	err := s.DB.QueryRow(r.Context(), `INSERT INTO chat_logs(session_id, lang, question, answer, citations, refused, category, latency_ms,
+			trace, outcome, model, free, prompt_version, retrieve_ms, tokens_in, tokens_out, tokens_thinking, retrieval)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+		in.SessionID, in.Lang, question, RedactPII(a.Answer), cites, a.Refused, category, a.LatencyMS,
+		tr.id, a.outcome(), used.Model, used.Free, promptVersion, a.RetrieveMS, used.In, used.Out, used.Thinking, retrievalJSON(a.Retrieved)).Scan(&a.ID)
 	if err != nil {
 		return err
 	}
@@ -496,6 +519,7 @@ func (s *Service) ReindexHandler(w http.ResponseWriter, r *http.Request) error {
 // Purge deletes chat logs and visit statistics older than the retention period (threat A5, PDPA).
 func Purge(ctx context.Context, db *pgxpool.Pool, days int) {
 	db.Exec(ctx, `DELETE FROM chat_logs WHERE created_at < now() - make_interval(days => $1)`, days)
+	db.Exec(ctx, `DELETE FROM ai_calls WHERE created_at < now() - make_interval(days => $1)`, days)
 	db.Exec(ctx, `DELETE FROM page_views WHERE created_at < now() - make_interval(days => $1)`, days)
 	db.Exec(ctx, `DELETE FROM app_events WHERE created_at < now() - make_interval(days => $1)`, days)
 	db.Exec(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
@@ -509,10 +533,10 @@ func Classify(q string) string {
 		words []string
 	}{
 		{"ritual", []string{"ไหว้", "สักการะ", "บูชา", "ของไหว้", "ขอพร", "แก้บน", "พิธี", "祭拜", "拜", "供品", "祈福", "仪式", "worship", "offering", "pray", "ritual"}},
-		{"history", []string{"ประวัติ", "ตำนาน", "ความเป็นมา", "โบราณ", "历史", "传说", "来历", "history", "legend", "origin"}},
-		{"event", []string{"งาน", "เทศกาล", "วันไหน", "ประเพณี", "节日", "活动", "庆典", "festival", "event", "when"}},
-		{"travel", []string{"เดินทาง", "ไปยังไง", "ที่จอดรถ", "เปิด", "ปิด", "เส้นทาง", "交通", "怎么去", "开放", "路线", "how to get", "get there", "how do i get", "open", "route", "parking"}},
-		{"community", []string{"ร้าน", "อาหาร", "ที่พัก", "สินค้า", "ของฝาก", "餐", "住宿", "特产", "商店", "food", "shop", "hotel", "souvenir"}},
+		{"history", []string{"คือใคร", "เป็นใคร", "是谁", "who is", "who was", "ประวัติ", "ตำนาน", "ความเป็นมา", "โบราณ", "历史", "传说", "来历", "history", "legend", "origin"}},
+		{"event", []string{"งาน", "เทศกาล", "วันไหน", "ประเพณี", "节日", "活动", "庆典", "festival", "event", "when", "เมื่อไร", "เมื่อไหร่", "什么时候", "几月"}},
+		{"travel", []string{"เดินทาง", "ไปยังไง", "ที่จอดรถ", "เปิด", "ปิด", "เส้นทาง", "交通", "怎么去", "开放", "路线", "how to get", "get there", "how do i get", "open", "route", "parking", "ที่ไหน", "อยู่ไหน", "จอดรถ", "在哪", "哪里", "where", "停车"}},
+		{"community", []string{"ร้าน", "อาหาร", "ที่พัก", "สินค้า", "ของฝาก", "餐", "住宿", "特产", "商店", "food", "shop", "hotel", "souvenir", "ราคา", "ซื้อ", "价格", "price", "buy"}},
 	}
 	for _, t := range topics {
 		for _, w := range t.words {
